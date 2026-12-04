@@ -1,0 +1,48 @@
+{
+  "base_url": "http://127.0.0.1:30009",
+  "model": "qwen4-35b-a3b-fp8",
+  "decode": [
+    {
+      "concurrency": 1,
+      "thinking": true,
+      "temperature": 0.0,
+      "num_prompts": 4,
+      "median_decode_tok_s": 309.9612004615095,
+      "mean_decode_tok_s": 359.55878468508615,
+      "min_decode_tok_s": 229.21272601990913,
+      "max_decode_tok_s": 589.1000117974165,
+      "median_e2e_tok_s": 304.6118594666199,
+      "median_ttft_ms": 32.506235991604626,
+      "per_prompt": [
+        {
+          "prompt_tokens": 66,
+          "completion_tokens": 512,
+          "ttft_ms": 31.5,
+          "decode_tok_s": 303.83,
+          "e2e_tok_s": 298.82
+        },
+        {
+          "prompt_tokens": 71,
+          "completion_tokens": 512,
+          "ttft_ms": 32.2,
+          "decode_tok_s": 589.1,
+          "e2e_tok_s": 569.13
+        },
+        {
+          "prompt_tokens": 83,
+          "completion_tokens": 512,
+          "ttft_ms": 32.8,
+          "decode_tok_s": 229.21,
+          "e2e_tok_s": 226.33
+        },
+        {
+          "prompt_tokens": 72,
+          "completion_tokens": 512,
+          "ttft_ms": 32.9,
+          "decode_tok_s": 316.09,
+          "e2e_tok_s": 310.4
+        }
+      ]
+    }
+  ]
+}

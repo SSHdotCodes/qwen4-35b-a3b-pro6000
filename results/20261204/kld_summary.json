@@ -1,0 +1,84 @@
+{
+  "protocol": "eval_kld_sglang.py (4 domains: code, math, agentic, prose; 1,528 scored prompt positions vs unmodified Official Qwen/Qwen4-35B-A3B-FP8)",
+  "official_fp8_optimized_vs_fp8_ref": {
+    "mean_kld": 0.0,
+    "top1_agree_count": 1528,
+    "top1_total": 1528,
+    "top1_agree_pct": 100.0,
+    "ppl_ref_fp8": 2.6308,
+    "ppl_cand": 2.6308,
+    "ppl_delta": 0.0,
+    "per_domain": {
+      "code": {
+        "tokens": 520,
+        "mean_kld": 0.0
+      },
+      "math": {
+        "tokens": 474,
+        "mean_kld": 0.0
+      },
+      "agentic": {
+        "tokens": 380,
+        "mean_kld": 0.0
+      },
+      "prose": {
+        "tokens": 154,
+        "mean_kld": 0.0
+      }
+    }
+  },
+  "w4a8_optimized_vs_fp8_ref": {
+    "mean_kld": 0.04583,
+    "top1_agree_count": 1442,
+    "top1_total": 1528,
+    "top1_agree_pct": 94.37,
+    "ppl_ref_fp8": 2.6308,
+    "ppl_cand": 2.6587,
+    "ppl_delta": 0.0279,
+    "per_domain": {
+      "code": {
+        "tokens": 520,
+        "mean_kld": 0.013428
+      },
+      "math": {
+        "tokens": 474,
+        "mean_kld": 0.037179
+      },
+      "agentic": {
+        "tokens": 380,
+        "mean_kld": 0.072752
+      },
+      "prose": {
+        "tokens": 154,
+        "mean_kld": 0.115433
+      }
+    }
+  },
+  "w4a8_bf16_qsa_vs_fp8_ref": {
+    "mean_kld": 0.043582,
+    "top1_agree_count": 1441,
+    "top1_total": 1528,
+    "top1_agree_pct": 94.31,
+    "ppl_ref_fp8": 2.6308,
+    "ppl_cand": 2.6379,
+    "ppl_delta": 0.0071,
+    "per_domain": {
+      "code": {
+        "tokens": 520,
+        "mean_kld": 0.012271
+      },
+      "math": {
+        "tokens": 474,
+        "mean_kld": 0.036519
+      },
+      "agentic": {
+        "tokens": 380,
+        "mean_kld": 0.066785
+      },
+      "prose": {
+        "tokens": 154,
+        "mean_kld": 0.113789
+      }
+    }
+  }
+}

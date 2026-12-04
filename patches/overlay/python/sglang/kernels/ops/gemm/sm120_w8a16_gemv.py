@@ -1,0 +1,51 @@
+from __future__ import annotations
+
+import torch
+
+from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+
+
+@cache_once
+def _w8a16_module(
+    block128: bool, n_warps: int, k_warps: int, m_tiles: int, split_k: int
+):
+    args = make_cpp_args(block128, n_warps, k_warps, m_tiles, split_k)
+    return load_jit(
+        "sm120_w8a16_gemv_pdl",
+        *args,
+        cuda_files=["gemm/sm120_w8a16_gemv.cuh"],
+        cuda_wrappers=[("run", f"sglang::sm120_w8a16_gemv::Sm120W8A16Gemv<{args}>::run")],
+        extra_cuda_cflags=["-O3"],
+    )
+
+
+def sm120_w8a16_gemv(
+    x: torch.Tensor,
+    w_fp8: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    block128: bool = False,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """PDL-enabled SM120 PTX W8A16 FP8 GEMV for 1 <= M <= 16, K % 128 == 0, N % 16 == 0."""
+    m, k = x.shape
+    n = w_fp8.shape[0]
+    m_tiles = 1 if m <= 8 else 2
+
+    if n > 16384:
+        n_warps, k_warps, split_k = 4, 1, 1
+    elif n <= 3072 and k >= 2048:
+        n_warps, k_warps, split_k = 1, 4, 2
+    else:
+        n_warps, k_warps, split_k = 1, 4, 1
+
+    mod = _w8a16_module(block128, n_warps, k_warps, m_tiles, split_k)
+    if out is None:
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+    if split_k > 1:
+        p = torch.empty((split_k, m, n), dtype=torch.float32, device=x.device)
+    else:
+        p = torch.empty((1,), dtype=torch.float32, device=x.device)
+
+    mod.run(x, w_fp8.view(torch.uint8), scale.contiguous(), out, p)
+    return out

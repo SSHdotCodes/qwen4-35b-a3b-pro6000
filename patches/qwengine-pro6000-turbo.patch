@@ -1,0 +1,2042 @@
+diff --git a/apps/profile/qwengine_profile.cpp b/apps/profile/qwengine_profile.cpp
+index b574e99..f477d96 100644
+--- a/apps/profile/qwengine_profile.cpp
++++ b/apps/profile/qwengine_profile.cpp
+@@ -71,13 +71,17 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
+     for (int32_t i = 0; i < T; ++i) h_pos[i] = rt.position() + i;
+     CUDA_CHECK(cudaMemcpy(ws.tokens, h_toks.data(), sizeof(int32_t) * T, cudaMemcpyHostToDevice));
+     CUDA_CHECK(cudaMemcpy(ws.positions, h_pos.data(), sizeof(int32_t) * T, cudaMemcpyHostToDevice));
+-    rt.ple_store().gather_tokens(h_toks.data(), T, rt.ngram_history(), rt.ple_staging_host());
++    if (!rt.ple_store().is_vram_resident()) {
++        rt.ple_store().gather_tokens(h_toks.data(), T, rt.ngram_history(), rt.ple_staging_host());
++    }
+ 
+     StepIo io;
+     io.T         = T;
+     io.tokens    = ws.tokens;
+     io.positions = ws.positions;
+     io.pass      = T == 1 ? Pass::Decode : Pass::Verify;
++    io.ple_prev1 = rt.ngram_history().prev1;
++    io.ple_prev2 = rt.ngram_history().prev2;
+ 
+     Timer timer;
+     std::map<std::string, double> us;
+@@ -108,7 +112,12 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
+             if (l == dims::kPleLayer) {
+                 us["02_ple_L1"] += timer.measure_us(s, [&] {
+                     const PleWeights& pw = wts.ple();
+-                    k::ple_dequant(rt.ple_staging_device(), T, rt.ple_store().weight_scale(), ws.E, s);
++                    if (fwd.context().ple_vram.table != nullptr) {
++                        k::ple_dequant_vram(fwd.context().ple_vram, io.tokens, T, nullptr,
++                                            io.ple_prev1, io.ple_prev2, ws.E, s);
++                    } else {
++                        k::ple_dequant(rt.ple_staging_device(), T, rt.ple_store().weight_scale(), ws.E, s);
++                    }
+                     dense_fp8(ws.E, pw.key, k::linear_store_bf16(ws.K));
+                     dense_fp8(ws.E, pw.value, k::linear_store_bf16(ws.V));
+                     const k::PleMixWeights mw{pw.norm_key.data, pw.norm_query.data, pw.norm_conv.data, pw.conv.data};
+@@ -250,9 +259,15 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
+                                            L.attention_conv.base_kernel, B, ws.dflash_conv_in, s);
+                 });
+                 us["22_df_qkv_rope_x5"] += timer.measure_us(s, [&] {
+-                    k::linear_fp8(ws.dflash_conv_in, B, fp8(L.qkv_proj),
+-                                  k::linear_store_bf16(ws.dflash_qkv), ws.linear_ws,
+-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
++                    if (L.qkv_nvfp4.codes != nullptr && !rt.options().dense_bf16) {
++                        k::dflash_linear_k2048_nvfp4(ws.dflash_conv_in, B, L.qkv_nvfp4.codes,
++                                                     L.qkv_nvfp4.scales, L.qkv_nvfp4.row_scales,
++                                                     L.qkv_nvfp4.n, ws.dflash_qkv, s);
++                    } else {
++                        k::linear_fp8(ws.dflash_conv_in, B, fp8(L.qkv_proj),
++                                      k::linear_store_bf16(ws.dflash_qkv), ws.linear_ws,
++                                      ws.linear_ws_bytes, s, rt.options().fp8_path);
++                    }
+                     k::dflash_qk_norm_rope(ws.dflash_qkv, L.q_norm, L.k_norm, ws.dflash_frontier, B,
+                                            cfg.rms_norm_eps, ws.dflash_q, ws.dflash_k, ws.dflash_v,
+                                            s);
+@@ -265,9 +280,15 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
+                                             ws.dflash_attn_out, ws.dflash_attn_ws, s);
+                 });
+                 us["24_df_oproj_fin_x5"] += timer.measure_us(s, [&] {
+-                    k::linear_fp8(ws.dflash_attn_out, B, fp8(L.o_proj),
+-                                  k::linear_store_bf16(ws.dflash_sub_out), ws.linear_ws,
+-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
++                    if (L.o_nvfp4.codes != nullptr && !rt.options().dense_bf16) {
++                        k::dflash_linear_k2048_nvfp4(ws.dflash_attn_out, B, L.o_nvfp4.codes,
++                                                     L.o_nvfp4.scales, L.o_nvfp4.row_scales,
++                                                     L.o_nvfp4.n, ws.dflash_sub_out, s);
++                    } else {
++                        k::linear_fp8(ws.dflash_attn_out, B, fp8(L.o_proj),
++                                      k::linear_store_bf16(ws.dflash_sub_out), ws.linear_ws,
++                                      ws.linear_ws_bytes, s, rt.options().fp8_path);
++                    }
+                     k::dflash_conv_finish_add_rmsnorm(ws.dflash_sub_out, ws.dflash_conv_proj,
+                                                       L.attention_conv.base_kernel, ws.dflash_x,
+                                                       L.post_attention_layernorm, B, 0,
+@@ -281,12 +302,21 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
+                                            B, ws.dflash_conv_in, s);
+                 });
+                 us["25_df_mlp_x5"] += timer.measure_us(s, [&] {
+-                    k::linear_fp8(ws.dflash_conv_in, B, fp8(L.gate_up_proj),
+-                                  k::linear_swiglu(ws.dflash_mlp_h), ws.linear_ws,
+-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+-                    k::linear_fp8(ws.dflash_mlp_h, B, fp8(L.down_proj),
+-                                  k::linear_store_bf16(ws.dflash_sub_out), ws.linear_ws,
+-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
++                    if (L.gate_up_nvfp4.codes != nullptr && !rt.options().dense_bf16) {
++                        k::dflash_mlp_gate_up_nvfp4_swiglu(
++                            ws.dflash_conv_in, B, L.gate_up_nvfp4.codes, L.gate_up_nvfp4.scales,
++                            L.gate_up_nvfp4.row_scales, ws.dflash_mlp_h, s);
++                        k::dflash_mlp_down_nvfp4(ws.dflash_mlp_h, B, L.down_nvfp4.codes,
++                                                 L.down_nvfp4.scales, L.down_nvfp4.row_scales,
++                                                 ws.dflash_sub_out, s);
++                    } else {
++                        k::linear_fp8(ws.dflash_conv_in, B, fp8(L.gate_up_proj),
++                                      k::linear_swiglu(ws.dflash_mlp_h), ws.linear_ws,
++                                      ws.linear_ws_bytes, s, rt.options().fp8_path);
++                        k::linear_fp8(ws.dflash_mlp_h, B, fp8(L.down_proj),
++                                      k::linear_store_bf16(ws.dflash_sub_out), ws.linear_ws,
++                                      ws.linear_ws_bytes, s, rt.options().fp8_path);
++                    }
+                     const bool last = (l + 1 == k::kDflashLayers);
+                     k::dflash_conv_finish_add_rmsnorm(
+                         ws.dflash_sub_out, ws.dflash_conv_proj, L.mlp_conv.base_kernel, ws.dflash_x,
+@@ -294,8 +324,8 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
+                         cfg.rms_norm_eps, ws.dflash_n, s);
+                 });
+             }
+-            const bool use_short = rt.options().dflash_use_draft_head && wts.draft_head().codes;
+-            const int32_t vocab  = use_short ? wts.draft_head().n : dims::kVocab;
++            const bool use_short = rt.options().dflash_use_draft_head && wts.has_draft_head();
++            const int32_t vocab  = use_short ? wts.draft_head_rows() : dims::kVocab;
+             us["26_df_head_x7"] += timer.measure_us(s, [&] {
+                 if (use_short) fwd.draft_head(ws.dflash_n, S, ws.logits, s);
+                 else fwd.lm_head(ws.dflash_n, S, ws.logits, s);
+diff --git a/src/io/CMakeLists.txt b/src/io/CMakeLists.txt
+index b4a772e..478eccc 100644
+--- a/src/io/CMakeLists.txt
++++ b/src/io/CMakeLists.txt
+@@ -2,4 +2,4 @@ add_library(qwengine_io STATIC
+   ple_store.cpp
+ )
+ qwengine_internal_includes(qwengine_io)
+-target_link_libraries(qwengine_io PUBLIC qwengine_core)
++target_link_libraries(qwengine_io PUBLIC qwengine_core spdlog::spdlog)
+diff --git a/src/io/ple_store.cpp b/src/io/ple_store.cpp
+index 0038f7d..eb293e3 100644
+--- a/src/io/ple_store.cpp
++++ b/src/io/ple_store.cpp
+@@ -1,5 +1,12 @@
+ #include "io/ple_store.h"
+ 
++#include "core/device.h"
++#include "core/host_memory.h"
++
++#include <spdlog/spdlog.h>
++
++#include <chrono>
++#include <cstdlib>
+ #include <cstring>
+ #include <stdexcept>
+ #include <string>
+@@ -130,6 +137,59 @@ PleStore::~PleStore() {
+     }
+ }
+ 
++bool PleStore::try_upload_to_vram(cudaStream_t stream, int /*read_threads*/,
++                                  std::size_t min_free_bytes) {
++    if (vram_table_.p != nullptr) return true;
++    if (const char* env = std::getenv("QWENGINE_PLE_VRAM")) {
++        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0) return false;
++    }
++    const std::size_t total_bytes = static_cast<std::size_t>(table_bytes());
++    std::size_t free_mem = 0, total_mem = 0;
++    if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess) return false;
++    if (free_mem < total_bytes + min_free_bytes) return false;
++
++    const auto t0 = std::chrono::steady_clock::now();
++    try {
++        vram_table_ = DeviceBuffer(total_bytes);
++    } catch (...) {
++        vram_table_ = DeviceBuffer{};
++        return false;
++    }
++
++    const std::size_t shard_bytes = static_cast<std::size_t>(params_.shard_rows) * kNgramRowBytes;
++    PinnedHostBuffer stage[2] = {PinnedHostBuffer(shard_bytes), PinnedHostBuffer(shard_bytes)};
++    cudaEvent_t done[2]       = {nullptr, nullptr};
++    CUDA_CHECK(cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming));
++    CUDA_CHECK(cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming));
++
++    auto* dst_base = static_cast<std::uint8_t*>(vram_table_.p);
++    for (int s = 0; s < kNgramShards; ++s) {
++        const int slot = s & 1;
++        if (s >= 2) CUDA_CHECK(cudaEventSynchronize(done[slot]));
++        std::memcpy(stage[slot].data(), shard_base_[static_cast<std::size_t>(s)], shard_bytes);
++        CUDA_CHECK(cudaMemcpyAsync(dst_base + static_cast<std::size_t>(s) * shard_bytes,
++                                   stage[slot].data(), shard_bytes, cudaMemcpyHostToDevice, stream));
++        CUDA_CHECK(cudaEventRecord(done[slot], stream));
++    }
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    cudaEventDestroy(done[0]);
++    cudaEventDestroy(done[1]);
++
++    // Release host mmap mappings now that the full table is VRAM-resident.
++    for (const auto& m : mappings_) {
++        if (m.addr && m.addr != MAP_FAILED) ::munmap(m.addr, m.length);
++    }
++    mappings_.clear();
++    shard_base_.clear();
++
++    const double secs =
++        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++    spdlog::info("PLE table uploaded to VRAM ({:.2f} GiB in {:.2f}s, {:.1f} GB/s)",
++                 double(total_bytes) / double(1ull << 30), secs,
++                 secs > 0.0 ? double(total_bytes) / 1e9 / secs : 0.0);
++    return true;
++}
++
+ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHistory& history,
+                              std::uint8_t* staging) {
+     if (T <= 0) return;
+diff --git a/src/io/ple_store.h b/src/io/ple_store.h
+index 16074a9..78d03d0 100644
+--- a/src/io/ple_store.h
++++ b/src/io/ple_store.h
+@@ -15,9 +15,12 @@
+ //   row[h] = mixed2 % size[h] + offset[h]   for heads 0..7   (bigrams)
+ //   row[h] = mixed3 % size[h] + offset[h]   for heads 8..15  (trigrams)
+ 
++#include "core/arena.h"
+ #include "core/model_dims.h"
+ #include "core/safetensors.h"
+ 
++#include <cuda_runtime.h>
++
+ #include <cstddef>
+ #include <cstdint>
+ #include <vector>
+@@ -66,6 +69,16 @@ public:
+         return params_.total_rows * kNgramRowBytes;
+     }
+     [[nodiscard]] std::uint64_t lookups() const noexcept { return lookups_; }
++    void add_lookups(std::uint64_t n) noexcept { lookups_ += n; }
++
++    // Attempts to upload the full contiguous FP8 PLE table into GPU VRAM if sufficient free VRAM
++    // exists (keeping at least `min_free_bytes` headroom). Releases host mmap mappings on success.
++    bool try_upload_to_vram(cudaStream_t stream, int read_threads = 8,
++                            std::size_t min_free_bytes = (6ull << 30));
++    [[nodiscard]] bool is_vram_resident() const noexcept { return vram_table_.p != nullptr; }
++    [[nodiscard]] const std::uint8_t* vram_table() const noexcept {
++        return static_cast<const std::uint8_t*>(vram_table_.p);
++    }
+ 
+     // Gathers raw FP8 E4M3 rows [T][16][128] into `staging` (T * 2048 bytes, 16-byte aligned).
+     void gather_tokens(const std::int32_t* tokens, int T, const NgramHistory& history,
+@@ -80,6 +93,7 @@ private:
+     PleParams params_{};
+     std::vector<MappedFile> mappings_;
+     std::vector<const std::uint8_t*> shard_base_;  // [128] pointers into mmap'd files
++    DeviceBuffer vram_table_;
+     std::uint64_t lookups_ = 0;
+ };
+ 
+diff --git a/src/kernels/dflash/dflash.cu b/src/kernels/dflash/dflash.cu
+index 22cd51f..9714859 100644
+--- a/src/kernels/dflash/dflash.cu
++++ b/src/kernels/dflash/dflash.cu
+@@ -1,15 +1,19 @@
+ #include "kernels/dflash/dflash.h"
+ 
+ #include "core/device.h"
++#include "kernels/common/l2.cuh"
+ #include "kernels/common/math.h"
+ #include "kernels/common/score_id_order.cuh"
+ #include "kernels/common/warp.cuh"
+ #include "kernels/head/sampling_device.cuh"
+ 
++#include <cuda_fp16.h>
+ #include <cuda_fp8.h>
+ 
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
+ #include <stdexcept>
+ 
+ namespace qwengine::kernels {
+@@ -881,54 +885,63 @@ __launch_bounds__(128) __global__
+ }
+ 
+ // ---------------------------------------------------------------------------
+-// 9. Lazy Sequential DFlash2 Candidate Selector Walk (1 CTA, 256 threads)
++// 9. Lazy Sequential DFlash2 Candidate Selector Walk (1 CTA, 512 threads = 16 warps, 1 warp/cand)
+ 
+-__launch_bounds__(256) __global__ void dflash_select_candidates_kernel(
++__launch_bounds__(512) __global__ void dflash_select_candidates_kernel(
+     const float* __restrict__ topk_vals, const std::int32_t* __restrict__ topk_ids,
+     const float* __restrict__ g_proj, const __nv_bfloat16* __restrict__ pred_cb,
+     const __nv_bfloat16* __restrict__ succ_cb, const std::int32_t* __restrict__ anchor_dev,
+     const std::int32_t* __restrict__ frontier_dev, const std::uint32_t* __restrict__ seq_dev,
+     const SamplingConfig* __restrict__ cfg_ptr, std::int32_t slots,
+-    std::int32_t* __restrict__ drafts_out, DraftDistribution* __restrict__ dists_out) {
+-    const int r = static_cast<int>(threadIdx.x);  // 0..255 (full selector rank = 256)
++    std::int32_t* __restrict__ drafts_out, DraftDistribution* __restrict__ dists_out,
++    float draft_temp_scale, bool match_truncation) {
++    const int tid  = static_cast<int>(threadIdx.x);  // 0..511
++    const int warp = tid >> 5;                       // 0..15 (1 warp per candidate)
++    const int lane = tid & 31;                       // 0..31 (8 dims per lane = 256)
+ 
+-    __shared__ float warp_smem[8];
++    __shared__ float s_pg[kDflashSelectorRank];
+     __shared__ float scores[kDflashSelectorTopK];
+     __shared__ std::int32_t s_pred;
+     __shared__ std::int32_t s_cids[kDflashSelectorTopK];
+ 
+-    const SamplingConfig cfg   = *cfg_ptr;
+-    const bool greedy          = !(cfg.temperature > 0.0f);
++    const SamplingConfig cfg    = *cfg_ptr;
++    const bool greedy           = !(cfg.temperature > 0.0f);
+     const std::int32_t frontier = *frontier_dev;
+     const std::uint32_t seq     = seq_dev ? *seq_dev : 0u;
+ 
+-    if (r == 0) s_pred = *anchor_dev;
++    if (tid == 0) s_pred = *anchor_dev;
+     __syncthreads();
+ 
+     for (int i = 0; i < slots; ++i) {
+         const std::int32_t pred = s_pred;
+-        if (r < kDflashSelectorTopK) {
+-            s_cids[r] = topk_ids[i * kDflashSelectorTopK + r];
++        if (tid < kDflashSelectorRank) {
++            s_pg[tid] = __bfloat162float(
++                            pred_cb[static_cast<std::int64_t>(pred) * kDflashSelectorRank + tid]) *
++                        g_proj[i * kDflashSelectorRank + tid];
++        }
++        if (tid < kDflashSelectorTopK) {
++            s_cids[tid] = topk_ids[i * kDflashSelectorTopK + tid];
+         }
+         __syncthreads();
+ 
+-        const float p_g = __bfloat162float(
+-                              pred_cb[static_cast<std::int64_t>(pred) * kDflashSelectorRank + r]) *
+-                          g_proj[i * kDflashSelectorRank + r];
+-
+-        for (int c = 0; c < kDflashSelectorTopK; ++c) {
+-            const std::int32_t cid = s_cids[c];
+-            const float prod =
+-                p_g * __bfloat162float(
+-                          succ_cb[static_cast<std::int64_t>(cid) * kDflashSelectorRank + r]);
+-            const float dot = block_sum_256(prod, warp_smem);
+-            if (r == 0) {
+-                scores[c] = topk_vals[i * kDflashSelectorTopK + c] + dot;
+-            }
+-            __syncthreads();
++        // All 16 candidates scored in parallel: warp `warp` owns candidate `warp`.
++        const std::int32_t cid = s_cids[warp];
++        const int col          = lane * 8;
++        const uint4 sv = *reinterpret_cast<const uint4*>(
++            succ_cb + static_cast<std::int64_t>(cid) * kDflashSelectorRank + col);
++        const auto* sb = reinterpret_cast<const __nv_bfloat16*>(&sv);
++        float acc      = 0.0f;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            acc = fmaf(s_pg[col + j], __bfloat162float(sb[j]), acc);
+         }
++        const float dot = df_warp_sum(acc);
++        if (lane == 0) {
++            scores[warp] = topk_vals[i * kDflashSelectorTopK + warp] + dot;
++        }
++        __syncthreads();
+ 
+-        if (r == 0) {
++        if (tid == 0) {
+             int best = 0;
+             if (greedy) {
+                 float best_s = scores[0];
+@@ -940,38 +953,76 @@ __launch_bounds__(256) __global__ void dflash_select_candidates_kernel(
+                 }
+                 if (dists_out) dists_out[i].n = 0;
+             } else {
+-                float max_s = scores[0];
+-                for (int c = 1; c < kDflashSelectorTopK; ++c) {
+-                    if (scores[c] > max_s) max_s = scores[c];
++                // Sort 16 candidates descending so top_p/min_p truncation mirrors target sampler.
++                int order[kDflashSelectorTopK];
++                for (int c = 0; c < kDflashSelectorTopK; ++c) order[c] = c;
++                if (match_truncation) {
++                    for (int a = 1; a < kDflashSelectorTopK; ++a) {
++                        const int key_idx  = order[a];
++                        const float key_sc = scores[key_idx];
++                        int b              = a - 1;
++                        while (b >= 0 && scores[order[b]] < key_sc) {
++                            order[b + 1] = order[b];
++                            --b;
++                        }
++                        order[b + 1] = key_idx;
++                    }
++                }
++                float max_s = scores[order[0]];
++                if (!match_truncation) {
++                    for (int c = 1; c < kDflashSelectorTopK; ++c) {
++                        if (scores[c] > max_s) max_s = scores[c];
++                    }
+                 }
+-                const float inv_t = 1.0f / cfg.temperature;
++                const float inv_t = 1.0f / (cfg.temperature * draft_temp_scale);
+                 float probs[kDflashSelectorTopK];
+                 float z = 0.0f;
+                 for (int c = 0; c < kDflashSelectorTopK; ++c) {
+-                    probs[c] = expf((scores[c] - max_s) * inv_t);
++                    probs[c] = expf((scores[order[c]] - max_s) * inv_t);
+                     z += probs[c];
+                 }
++                int support = kDflashSelectorTopK;
++                if (match_truncation) {
++                    const int k_cap = (cfg.top_k > 0 && cfg.top_k < kDflashSelectorTopK)
++                                          ? cfg.top_k
++                                          : kDflashSelectorTopK;
++                    const float min_p_thresh = (cfg.min_p > 0.0f) ? cfg.min_p * probs[0] : -1.0f;
++                    const bool top_p_active  = (cfg.top_p > 0.0f && cfg.top_p < 1.0f);
++                    const float top_p_target = cfg.top_p * z;
++                    float cum                = 0.0f;
++                    support                  = 0;
++                    for (int c = 0; c < k_cap; ++c) {
++                        if (min_p_thresh >= 0.0f && probs[c] < min_p_thresh) break;
++                        cum += probs[c];
++                        support = c + 1;
++                        if (top_p_active && cum >= top_p_target) break;
++                    }
++                    if (support < 1) support = 1;
++                    z = 0.0f;
++                    for (int c = 0; c < support; ++c) z += probs[c];
++                }
+                 const float inv_z = 1.0f / z;
+-                for (int c = 0; c < kDflashSelectorTopK; ++c) probs[c] *= inv_z;
++                for (int c = 0; c < support; ++c) probs[c] *= inv_z;
+ 
+                 if (dists_out) {
+-                    dists_out[i].n = kDflashSelectorTopK;
+-                    for (int c = 0; c < kDflashSelectorTopK; ++c) {
+-                        dists_out[i].ids[c]   = s_cids[c];
++                    dists_out[i].n = support;
++                    for (int c = 0; c < support; ++c) {
++                        dists_out[i].ids[c]   = s_cids[order[c]];
+                         dists_out[i].probs[c] = probs[c];
+                     }
+                 }
+                 const float u =
+                     sampling_uniform(cfg.seed, frontier + 1 + i, kSamplePurposeDraft, seq);
+                 float cdf = 0.0f;
+-                best      = kDflashSelectorTopK - 1;
+-                for (int c = 0; c < kDflashSelectorTopK; ++c) {
++                int pick  = support - 1;
++                for (int c = 0; c < support; ++c) {
+                     cdf += probs[c];
+                     if (u < cdf) {
+-                        best = c;
++                        pick = c;
+                         break;
+                     }
+                 }
++                best = order[pick];
+             }
+             const std::int32_t chosen = s_cids[best];
+             drafts_out[i]             = chosen;
+@@ -1116,9 +1167,735 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
+                               const SamplingConfig* config, std::int32_t slots,
+                               std::int32_t* drafts_out, DraftDistribution* dists_out,
+                               cudaStream_t stream) {
+-    dflash_select_candidates_kernel<<<1, 256, 0, stream>>>(
++    static const float kDraftTempScale = [] {
++        if (const char* env = std::getenv("QWENGINE_DFLASH_DRAFT_TEMP_SCALE")) {
++            const float v = std::strtof(env, nullptr);
++            if (v > 0.05f && v < 10.0f) return v;
++        }
++        return 1.0f;
++    }();
++    static const bool kMatchTrunc = [] {
++        if (const char* env = std::getenv("QWENGINE_DFLASH_MATCH_TRUNC")) {
++            return (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0);
++        }
++        return false;
++    }();
++    dflash_select_candidates_kernel<<<1, 512, 0, stream>>>(
+         topk_vals, topk_ids, g_proj, pred_cb, succ_cb, anchor_dev, frontier_dev, seq_dev, config,
+-        slots, drafts_out, dists_out);
++        slots, drafts_out, dists_out, kDraftTempScale, kMatchTrunc);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++// ---------------------------------------------------------------------------
++// 10. L2-resident NVFP4 draft head quantization + SM120 Blackwell MMA kernel
++
++namespace {
++
++__device__ __forceinline__ std::uint8_t quantize_e2m1_scalar(float v) {
++    const std::uint8_t sign = (v < 0.0f) ? 8u : 0u;
++    const float a           = fabsf(v);
++    std::uint8_t mag        = 0u;
++    if (a < 0.25f) mag = 0u;
++    else if (a < 0.75f) mag = 1u;
++    else if (a < 1.25f) mag = 2u;
++    else if (a < 1.75f) mag = 3u;
++    else if (a < 2.50f) mag = 4u;
++    else if (a < 3.50f) mag = 5u;
++    else if (a < 5.00f) mag = 6u;
++    else mag = 7u;
++    return sign | mag;
++}
++
++// One CTA (128 threads = 128 groups of 16 elements = 2048 dims) per output row.
++__launch_bounds__(128) __global__ void dflash_quantize_draft_head_nvfp4_kernel(
++    const std::uint8_t* __restrict__ lm_codes, const __nv_bfloat16* __restrict__ lm_scales,
++    const std::int32_t* __restrict__ vocab, std::int32_t rows,
++    std::uint8_t* __restrict__ dst_codes, std::uint8_t* __restrict__ dst_scales,
++    float* __restrict__ dst_row_scales) {
++    const int r = static_cast<int>(blockIdx.x);
++    if (r >= rows) return;
++    const int g            = static_cast<int>(threadIdx.x);  // 0..127 (group of 16)
++    const std::int32_t tok = vocab[r];
++    if (g == 0) {
++        dst_row_scales[r] = __bfloat162float(lm_scales[tok]);
++    }
++    const std::uint8_t* src = lm_codes + static_cast<std::int64_t>(tok) * kDflashHidden + g * 16;
++    const uint4 wq          = *reinterpret_cast<const uint4*>(src);
++    const std::uint32_t words[4] = {wq.x, wq.y, wq.z, wq.w};
++    float vals[16];
++    float gmax = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        __nv_fp8x2_e4m3 lo, hi;
++        lo.__x         = static_cast<__nv_fp8x2_storage_t>(words[i] & 0xffffu);
++        hi.__x         = static_cast<__nv_fp8x2_storage_t>(words[i] >> 16);
++        const float2 a = static_cast<float2>(lo);
++        const float2 b = static_cast<float2>(hi);
++        vals[4 * i + 0] = a.x;
++        vals[4 * i + 1] = a.y;
++        vals[4 * i + 2] = b.x;
++        vals[4 * i + 3] = b.y;
++        gmax = fmaxf(gmax, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y))));
++    }
++    const __nv_fp8_e4m3 gs_fp8 = __nv_fp8_e4m3(gmax * (1.0f / 6.0f));
++    const float gs             = static_cast<float>(gs_fp8);
++    const float inv_gs         = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
++    dst_scales[static_cast<std::int64_t>(r) * (kDflashHidden / 16) + g] = gs_fp8.__x;
++
++    std::uint8_t packed[8];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        const std::uint8_t lo = quantize_e2m1_scalar(vals[2 * i] * inv_gs);
++        const std::uint8_t hi = quantize_e2m1_scalar(vals[2 * i + 1] * inv_gs);
++        packed[i]             = static_cast<std::uint8_t>((hi << 4) | lo);
++    }
++    *reinterpret_cast<uint2*>(dst_codes + static_cast<std::int64_t>(r) * (kDflashHidden / 2) +
++                              g * 8) = *reinterpret_cast<const uint2*>(packed);
++}
++
++__device__ __forceinline__ uint4 df_ld_evict_last_u4(const void* p, std::uint64_t pol) {
++    uint4 v;
++    asm volatile("ld.global.nc.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
++                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++                 : "l"(p), "l"(pol));
++    return v;
++}
++
++__device__ __forceinline__ std::uint16_t df_ld_evict_last_u16(const void* p, std::uint64_t pol) {
++    std::uint16_t v;
++    asm volatile("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(p), "l"(pol));
++    return v;
++}
++
++__device__ __forceinline__ void df_decode_nvfp4(uint4 q, std::uint16_t s, std::uint32_t (&o)[16]) {
++    std::uint32_t s2;
++    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(s2) : "h"(s));
++    const float2 sf       = __half22float2(*reinterpret_cast<const __half2*>(&s2));
++    const __nv_bfloat162 slo = __float2bfloat162_rn(sf.x);
++    const __nv_bfloat162 shi = __float2bfloat162_rn(sf.y);
++    const std::uint32_t words[4] = {q.x, q.y, q.z, q.w};
++#pragma unroll
++    for (int w = 0; w < 4; ++w) {
++        std::uint32_t h[4];
++        asm("{\n"
++            ".reg .b8 b0, b1, b2, b3;\n"
++            "mov.b32 {b0, b1, b2, b3}, %4;\n"
++            "cvt.rn.bf16x2.e2m1x2 %0, b0;\n"
++            "cvt.rn.bf16x2.e2m1x2 %1, b1;\n"
++            "cvt.rn.bf16x2.e2m1x2 %2, b2;\n"
++            "cvt.rn.bf16x2.e2m1x2 %3, b3;\n"
++            "}"
++            : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
++            : "r"(words[w]));
++        const __nv_bfloat162 sc = w < 2 ? slo : shi;
++#pragma unroll
++        for (int b = 0; b < 4; ++b) {
++            const __nv_bfloat162 cs = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h[b]), sc);
++            o[4 * w + b]            = *reinterpret_cast<const std::uint32_t*>(&cs);
++        }
++    }
++}
++
++__device__ __forceinline__ void df_mma_bf16(float (&d)[4], std::uint32_t a0, std::uint32_t a1,
++                                            std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
++                                            std::uint32_t b1) {
++    asm volatile(
++        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
++        "{%0,%1,%2,%3};"
++        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++}
++
++// 4 warps x 4 K-chunks (32 cols/lane -> 128 cols/warp-step -> 512 cols/step x 4 iters = 2048).
++// Each CTA computes 16 output rows x M tokens (1 <= M <= 8) with L2::evict_last weight pinning.
++__global__ void __launch_bounds__(128, 6)
++    dflash_draft_head_nvfp4_kernel(const __nv_bfloat16* __restrict__ x, int M,
++                                   const std::uint8_t* __restrict__ codes,
++                                   const std::uint8_t* __restrict__ scales,
++                                   const float* __restrict__ row_scales, int N,
++                                   float* __restrict__ logits) {
++    constexpr int K        = kDflashHidden;  // 2048
++    constexpr int CB       = K / 2;          // 1024
++    constexpr int SB       = K / 16;         // 128
++    constexpr int kWarps   = 4;
++    constexpr int kIters   = (K / 128) / kWarps;  // 4
++    __shared__ float red[kWarps][32][4];
++
++    const int lane = static_cast<int>(threadIdx.x) & 31;
++    const int warp = static_cast<int>(threadIdx.x) >> 5;
++    const int g    = lane >> 2;  // 0..7
++    const int t    = lane & 3;   // 0..3
++    const int tile = static_cast<int>(blockIdx.x);
++    const int r0   = tile * 16 + g;
++    const int r1   = r0 + 8;
++
++    const std::uint64_t wpol     = l2::policy<l2::Evict::last>();
++    const std::uint8_t* wrow0    = codes + static_cast<std::int64_t>(r0) * CB;
++    const std::uint8_t* wsrow0   = scales + static_cast<std::int64_t>(r0) * SB;
++    const std::uint8_t* wrow1    = codes + static_cast<std::int64_t>(r1) * CB;
++    const std::uint8_t* wsrow1   = scales + static_cast<std::int64_t>(r1) * SB;
++    const __nv_bfloat16* xrow    = (g < M) ? (x + static_cast<std::int64_t>(g) * K) : nullptr;
++
++    auto load_step = [&](int c, uint4& q0, std::uint16_t& s0, uint4& q1, std::uint16_t& s1,
++                         std::uint32_t (&xv)[16]) {
++        q0 = df_ld_evict_last_u4(wrow0 + 16 * c, wpol);
++        s0 = df_ld_evict_last_u16(wsrow0 + 2 * c, wpol);
++        q1 = df_ld_evict_last_u4(wrow1 + 16 * c, wpol);
++        s1 = df_ld_evict_last_u16(wsrow1 + 2 * c, wpol);
++        if (xrow) {
++            const std::uint8_t* xp = reinterpret_cast<const std::uint8_t*>(xrow + 32 * c);
++#pragma unroll
++            for (int v = 0; v < 4; ++v) {
++                const uint4 xq = *reinterpret_cast<const uint4*>(xp + 16 * v);
++                xv[4 * v + 0]  = xq.x;
++                xv[4 * v + 1]  = xq.y;
++                xv[4 * v + 2]  = xq.z;
++                xv[4 * v + 3]  = xq.w;
++            }
++        } else {
++#pragma unroll
++            for (int v = 0; v < 16; ++v) xv[v] = 0u;
++        }
++    };
++
++    uint4 nq0, nq1;
++    std::uint16_t ns0, ns1;
++    std::uint32_t nx[16];
++    load_step(4 * warp + t, nq0, ns0, nq1, ns1, nx);
++
++    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++    for (int it = 0; it < kIters; ++it) {
++        const uint4 cq0         = nq0;
++        const std::uint16_t cs0 = ns0;
++        const uint4 cq1         = nq1;
++        const std::uint16_t cs1 = ns1;
++        std::uint32_t cx[16];
++#pragma unroll
++        for (int v = 0; v < 16; ++v) cx[v] = nx[v];
++
++        if (it + 1 < kIters) {
++            load_step(4 * (warp + (it + 1) * kWarps) + t, nq0, ns0, nq1, ns1, nx);
++        }
++        std::uint32_t a[16], b[16];
++        df_decode_nvfp4(cq0, cs0, a);
++        df_decode_nvfp4(cq1, cs1, b);
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            df_mma_bf16(d, a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], cx[2 * i],
++                        cx[2 * i + 1]);
++        }
++    }
++
++#pragma unroll
++    for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
++    __syncthreads();
++
++    if (warp == 0) {
++        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++        for (int ww = 0; ww < kWarps; ++ww)
++#pragma unroll
++            for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
++        const float f0 = row_scales[r0];
++        const float f1 = row_scales[r1];
++        const int n0   = 2 * t;
++        const int n1   = 2 * t + 1;
++        if (n0 < M) {
++            logits[static_cast<std::int64_t>(n0) * N + r0] = s[0] * f0;
++            logits[static_cast<std::int64_t>(n0) * N + r1] = s[2] * f1;
++        }
++        if (n1 < M) {
++            logits[static_cast<std::int64_t>(n1) * N + r0] = s[1] * f0;
++            logits[static_cast<std::int64_t>(n1) * N + r1] = s[3] * f1;
++        }
++    }
++}
++
++}  // namespace
++
++void dflash_quantize_draft_head_nvfp4(const std::uint8_t* lm_codes, const __nv_bfloat16* lm_scales,
++                                      const std::int32_t* vocab, std::int32_t rows,
++                                      std::uint8_t* dst_codes, std::uint8_t* dst_scales,
++                                      float* dst_row_scales, cudaStream_t stream) {
++    if (rows <= 0) return;
++    dflash_quantize_draft_head_nvfp4_kernel<<<dim3(unsigned(rows)), 128, 0, stream>>>(
++        lm_codes, lm_scales, vocab, rows, dst_codes, dst_scales, dst_row_scales);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++void dflash_draft_head_nvfp4(const __nv_bfloat16* x, std::int32_t rows,
++                             const std::uint8_t* codes, const std::uint8_t* scales,
++                             const float* row_scales, std::int32_t N, float* logits,
++                             cudaStream_t stream) {
++    if (rows <= 0) return;
++    if (rows > 8 || (N % 16) != 0) {
++        throw std::invalid_argument("dflash_draft_head_nvfp4: requires 1 <= rows <= 8 and N % 16 == 0");
++    }
++    dflash_draft_head_nvfp4_kernel<<<dim3(unsigned(N / 16)), 128, 0, stream>>>(
++        x, int(rows), codes, scales, row_scales, int(N), logits);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++// ---------------------------------------------------------------------------
++// 11. NVFP4 DFlash2 MLP quantization + fused SwiGLU gate_up & down kernels
++
++namespace {
++
++__device__ __forceinline__ uint4 df_ld_evict_first_u4(const void* p, std::uint64_t pol) {
++    uint4 v;
++    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
++                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++                 : "l"(p), "l"(pol));
++    return v;
++}
++
++__device__ __forceinline__ std::uint16_t df_ld_evict_first_u16(const void* p, std::uint64_t pol) {
++    std::uint16_t v;
++    asm volatile("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(p), "l"(pol));
++    return v;
++}
++
++// One CTA (256 threads) per output row; supports any K multiple of 16.
++__launch_bounds__(256) __global__ void dflash_quantize_bf16_to_nvfp4_kernel(
++    const __nv_bfloat16* __restrict__ src, int N, int K, bool interleave_halves,
++    std::uint8_t* __restrict__ dst_codes, std::uint8_t* __restrict__ dst_scales,
++    float* __restrict__ dst_row_scales) {
++    const int r = static_cast<int>(blockIdx.x);
++    if (r >= N) return;
++    const int src_row = interleave_halves ? ((r & 1) ? (N / 2 + (r >> 1)) : (r >> 1)) : r;
++    const __nv_bfloat16* srow = src + static_cast<std::int64_t>(src_row) * K;
++    const int ngroups         = K / 16;
++    const int tid             = static_cast<int>(threadIdx.x);
++
++    __shared__ float warp_max[8];
++    float local_max = 0.0f;
++    for (int g = tid; g < ngroups; g += 256) {
++        const __nv_bfloat16* p = srow + g * 16;
++#pragma unroll
++        for (int i = 0; i < 16; ++i) local_max = fmaxf(local_max, fabsf(__bfloat162float(p[i])));
++    }
++    for (int o = 16; o > 0; o >>= 1) {
++        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, o));
++    }
++    if ((tid & 31) == 0) warp_max[tid >> 5] = local_max;
++    __syncthreads();
++    float rmax = (tid < 8) ? warp_max[tid] : 0.0f;
++    if (tid < 32) {
++        for (int o = 4; o > 0; o >>= 1) {
++            rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, o));
++        }
++        if (tid == 0) warp_max[0] = rmax;
++    }
++    __syncthreads();
++    rmax = warp_max[0];
++
++    const float row_scale = (rmax > 0.0f) ? (rmax / (6.0f * 256.0f)) : 1.0f;
++    if (tid == 0) dst_row_scales[r] = row_scale;
++    const float inv_row_scale = 1.0f / row_scale;
++
++    for (int g = tid; g < ngroups; g += 256) {
++        const __nv_bfloat16* p = srow + g * 16;
++        float vals[16];
++        float gmax = 0.0f;
++#pragma unroll
++        for (int i = 0; i < 16; ++i) {
++            vals[i] = __bfloat162float(p[i]) * inv_row_scale;
++            gmax    = fmaxf(gmax, fabsf(vals[i]));
++        }
++        const __nv_fp8_e4m3 gs_fp8 = __nv_fp8_e4m3(gmax * (1.0f / 6.0f));
++        const float gs             = static_cast<float>(gs_fp8);
++        const float inv_gs         = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
++        dst_scales[static_cast<std::int64_t>(r) * ngroups + g] = gs_fp8.__x;
++
++        std::uint8_t packed[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const std::uint8_t lo = quantize_e2m1_scalar(vals[2 * i] * inv_gs);
++            const std::uint8_t hi = quantize_e2m1_scalar(vals[2 * i + 1] * inv_gs);
++            packed[i]             = static_cast<std::uint8_t>((hi << 4) | lo);
++        }
++        *reinterpret_cast<uint2*>(dst_codes + static_cast<std::int64_t>(r) * (K / 2) + g * 8) =
++            *reinterpret_cast<const uint2*>(packed);
++    }
++}
++
++// DFlash2 MLP gate|up [12288, 2048] interleaved NVFP4 + fused SwiGLU -> BF16 [B, 6144].
++__global__ void __launch_bounds__(128, 6)
++    dflash_mlp_gate_up_nvfp4_swiglu_kernel(const __nv_bfloat16* __restrict__ x, int B,
++                                           const std::uint8_t* __restrict__ codes,
++                                           const std::uint8_t* __restrict__ scales,
++                                           const float* __restrict__ row_scales,
++                                           __nv_bfloat16* __restrict__ out) {
++    constexpr int K      = 2048;
++    constexpr int I      = 6144;
++    constexpr int CB     = K / 2;
++    constexpr int SB     = K / 16;
++    constexpr int kWarps = 4;
++    constexpr int kIters = (K / 128) / kWarps;  // 4
++    __shared__ float red[kWarps][32][4];
++
++    const int lane = static_cast<int>(threadIdx.x) & 31;
++    const int warp = static_cast<int>(threadIdx.x) >> 5;
++    const int g    = lane >> 2;  // 0..7 (even=gate, odd=up)
++    const int t    = lane & 3;   // 0..3
++    const int tile = static_cast<int>(blockIdx.x);
++    const int r0   = tile * 16 + g;
++    const int r1   = r0 + 8;
++
++    const std::uint64_t wpol   = l2::policy<l2::Evict::first>();
++    const std::uint8_t* wrow0  = codes + static_cast<std::int64_t>(r0) * CB;
++    const std::uint8_t* wsrow0 = scales + static_cast<std::int64_t>(r0) * SB;
++    const std::uint8_t* wrow1  = codes + static_cast<std::int64_t>(r1) * CB;
++    const std::uint8_t* wsrow1 = scales + static_cast<std::int64_t>(r1) * SB;
++    const __nv_bfloat16* xrow  = (g < B) ? (x + static_cast<std::int64_t>(g) * K) : nullptr;
++
++    auto load_step = [&](int c, uint4& q0, std::uint16_t& s0, uint4& q1, std::uint16_t& s1,
++                         std::uint32_t (&xv)[16]) {
++        q0 = df_ld_evict_first_u4(wrow0 + 16 * c, wpol);
++        s0 = df_ld_evict_first_u16(wsrow0 + 2 * c, wpol);
++        q1 = df_ld_evict_first_u4(wrow1 + 16 * c, wpol);
++        s1 = df_ld_evict_first_u16(wsrow1 + 2 * c, wpol);
++        if (xrow) {
++            const std::uint8_t* xp = reinterpret_cast<const std::uint8_t*>(xrow + 32 * c);
++#pragma unroll
++            for (int v = 0; v < 4; ++v) {
++                const uint4 xq = *reinterpret_cast<const uint4*>(xp + 16 * v);
++                xv[4 * v + 0]  = xq.x;
++                xv[4 * v + 1]  = xq.y;
++                xv[4 * v + 2]  = xq.z;
++                xv[4 * v + 3]  = xq.w;
++            }
++        } else {
++#pragma unroll
++            for (int v = 0; v < 16; ++v) xv[v] = 0u;
++        }
++    };
++
++    uint4 nq0, nq1;
++    std::uint16_t ns0, ns1;
++    std::uint32_t nx[16];
++    load_step(4 * warp + t, nq0, ns0, nq1, ns1, nx);
++
++    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++    for (int it = 0; it < kIters; ++it) {
++        const uint4 cq0         = nq0;
++        const std::uint16_t cs0 = ns0;
++        const uint4 cq1         = nq1;
++        const std::uint16_t cs1 = ns1;
++        std::uint32_t cx[16];
++#pragma unroll
++        for (int v = 0; v < 16; ++v) cx[v] = nx[v];
++        if (it + 1 < kIters) {
++            load_step(4 * (warp + (it + 1) * kWarps) + t, nq0, ns0, nq1, ns1, nx);
++        }
++        std::uint32_t a[16], b[16];
++        df_decode_nvfp4(cq0, cs0, a);
++        df_decode_nvfp4(cq1, cs1, b);
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            df_mma_bf16(d, a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], cx[2 * i],
++                        cx[2 * i + 1]);
++        }
++    }
++
++#pragma unroll
++    for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
++    __syncthreads();
++
++    if (warp == 0) {
++        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++        for (int ww = 0; ww < kWarps; ++ww)
++#pragma unroll
++            for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
++        const float f0 = row_scales[r0];
++        const float f1 = row_scales[r1];
++        s[0] *= f0;
++        s[1] *= f0;
++        s[2] *= f1;
++        s[3] *= f1;
++        const float u0 = __shfl_xor_sync(0xffffffffu, s[0], 4);
++        const float u1 = __shfl_xor_sync(0xffffffffu, s[1], 4);
++        const float u2 = __shfl_xor_sync(0xffffffffu, s[2], 4);
++        const float u3 = __shfl_xor_sync(0xffffffffu, s[3], 4);
++        if ((g & 1) == 0) {
++            const int p0 = tile * 8 + (g >> 1);
++            const int p1 = p0 + 4;
++            const int n0 = 2 * t;
++            const int n1 = 2 * t + 1;
++            if (n0 < B) {
++                out[static_cast<std::int64_t>(n0) * I + p0] =
++                    __float2bfloat16_rn((s[0] / (1.0f + expf(-s[0]))) * u0);
++                out[static_cast<std::int64_t>(n0) * I + p1] =
++                    __float2bfloat16_rn((s[2] / (1.0f + expf(-s[2]))) * u2);
++            }
++            if (n1 < B) {
++                out[static_cast<std::int64_t>(n1) * I + p0] =
++                    __float2bfloat16_rn((s[1] / (1.0f + expf(-s[1]))) * u1);
++                out[static_cast<std::int64_t>(n1) * I + p1] =
++                    __float2bfloat16_rn((s[3] / (1.0f + expf(-s[3]))) * u3);
++            }
++        }
++    }
++}
++
++// DFlash2 MLP down_proj [2048, 6144] NVFP4 -> BF16 [B, 2048].
++// 128 CTAs x 8 warps (256 threads/CTA) x 6 K-iters (128 cols/iter/warp = 6144 total).
++__global__ void __launch_bounds__(256, 4)
++    dflash_mlp_down_nvfp4_kernel(const __nv_bfloat16* __restrict__ x, int B,
++                                 const std::uint8_t* __restrict__ codes,
++                                 const std::uint8_t* __restrict__ scales,
++                                 const float* __restrict__ row_scales,
++                                 __nv_bfloat16* __restrict__ out) {
++    constexpr int K      = 6144;
++    constexpr int N      = 2048;
++    constexpr int CB     = K / 2;
++    constexpr int SB     = K / 16;
++    constexpr int kWarps = 8;
++    constexpr int kIters = (K / 128) / kWarps;  // 6
++    __shared__ float red[kWarps][32][4];
++
++    const int lane = static_cast<int>(threadIdx.x) & 31;
++    const int warp = static_cast<int>(threadIdx.x) >> 5;
++    const int g    = lane >> 2;
++    const int t    = lane & 3;
++    const int tile = static_cast<int>(blockIdx.x);
++    const int r0   = tile * 16 + g;
++    const int r1   = r0 + 8;
++
++    const std::uint64_t wpol   = l2::policy<l2::Evict::first>();
++    const std::uint8_t* wrow0  = codes + static_cast<std::int64_t>(r0) * CB;
++    const std::uint8_t* wsrow0 = scales + static_cast<std::int64_t>(r0) * SB;
++    const std::uint8_t* wrow1  = codes + static_cast<std::int64_t>(r1) * CB;
++    const std::uint8_t* wsrow1 = scales + static_cast<std::int64_t>(r1) * SB;
++    const __nv_bfloat16* xrow  = (g < B) ? (x + static_cast<std::int64_t>(g) * K) : nullptr;
++
++    auto load_step = [&](int c, uint4& q0, std::uint16_t& s0, uint4& q1, std::uint16_t& s1,
++                         std::uint32_t (&xv)[16]) {
++        q0 = df_ld_evict_first_u4(wrow0 + 16 * c, wpol);
++        s0 = df_ld_evict_first_u16(wsrow0 + 2 * c, wpol);
++        q1 = df_ld_evict_first_u4(wrow1 + 16 * c, wpol);
++        s1 = df_ld_evict_first_u16(wsrow1 + 2 * c, wpol);
++        if (xrow) {
++            const std::uint8_t* xp = reinterpret_cast<const std::uint8_t*>(xrow + 32 * c);
++#pragma unroll
++            for (int v = 0; v < 4; ++v) {
++                const uint4 xq = *reinterpret_cast<const uint4*>(xp + 16 * v);
++                xv[4 * v + 0]  = xq.x;
++                xv[4 * v + 1]  = xq.y;
++                xv[4 * v + 2]  = xq.z;
++                xv[4 * v + 3]  = xq.w;
++            }
++        } else {
++#pragma unroll
++            for (int v = 0; v < 16; ++v) xv[v] = 0u;
++        }
++    };
++
++    uint4 nq0, nq1;
++    std::uint16_t ns0, ns1;
++    std::uint32_t nx[16];
++    load_step(4 * warp + t, nq0, ns0, nq1, ns1, nx);
++
++    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++    for (int it = 0; it < kIters; ++it) {
++        const uint4 cq0         = nq0;
++        const std::uint16_t cs0 = ns0;
++        const uint4 cq1         = nq1;
++        const std::uint16_t cs1 = ns1;
++        std::uint32_t cx[16];
++#pragma unroll
++        for (int v = 0; v < 16; ++v) cx[v] = nx[v];
++        if (it + 1 < kIters) {
++            load_step(4 * (warp + (it + 1) * kWarps) + t, nq0, ns0, nq1, ns1, nx);
++        }
++        std::uint32_t a[16], b[16];
++        df_decode_nvfp4(cq0, cs0, a);
++        df_decode_nvfp4(cq1, cs1, b);
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            df_mma_bf16(d, a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], cx[2 * i],
++                        cx[2 * i + 1]);
++        }
++    }
++
++#pragma unroll
++    for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
++    __syncthreads();
++
++    if (warp == 0) {
++        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++        for (int ww = 0; ww < kWarps; ++ww)
++#pragma unroll
++            for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
++        const float f0 = row_scales[r0];
++        const float f1 = row_scales[r1];
++        const int n0   = 2 * t;
++        const int n1   = 2 * t + 1;
++        if (n0 < B) {
++            out[static_cast<std::int64_t>(n0) * N + r0] = __float2bfloat16_rn(s[0] * f0);
++            out[static_cast<std::int64_t>(n0) * N + r1] = __float2bfloat16_rn(s[2] * f1);
++        }
++        if (n1 < B) {
++            out[static_cast<std::int64_t>(n1) * N + r0] = __float2bfloat16_rn(s[1] * f0);
++            out[static_cast<std::int64_t>(n1) * N + r1] = __float2bfloat16_rn(s[3] * f1);
++        }
++    }
++}
++
++// DFlash2 NVFP4 linear [N, 2048] -> BF16 [B, N] (used for qkv_proj [2560,2048] and o_proj [2048,2048]).
++__global__ void __launch_bounds__(128, 6)
++    dflash_linear_k2048_nvfp4_kernel(const __nv_bfloat16* __restrict__ x, int B,
++                                     const std::uint8_t* __restrict__ codes,
++                                     const std::uint8_t* __restrict__ scales,
++                                     const float* __restrict__ row_scales, int N,
++                                     __nv_bfloat16* __restrict__ out) {
++    constexpr int K      = 2048;
++    constexpr int CB     = K / 2;
++    constexpr int SB     = K / 16;
++    constexpr int kWarps = 4;
++    constexpr int kIters = (K / 128) / kWarps;  // 4
++    __shared__ float red[kWarps][32][4];
++
++    const int lane = static_cast<int>(threadIdx.x) & 31;
++    const int warp = static_cast<int>(threadIdx.x) >> 5;
++    const int g    = lane >> 2;
++    const int t    = lane & 3;
++    const int tile = static_cast<int>(blockIdx.x);
++    const int r0   = tile * 16 + g;
++    const int r1   = r0 + 8;
++
++    const std::uint64_t wpol   = l2::policy<l2::Evict::first>();
++    const std::uint8_t* wrow0  = codes + static_cast<std::int64_t>(r0) * CB;
++    const std::uint8_t* wsrow0 = scales + static_cast<std::int64_t>(r0) * SB;
++    const std::uint8_t* wrow1  = codes + static_cast<std::int64_t>(r1) * CB;
++    const std::uint8_t* wsrow1 = scales + static_cast<std::int64_t>(r1) * SB;
++    const __nv_bfloat16* xrow  = (g < B) ? (x + static_cast<std::int64_t>(g) * K) : nullptr;
++
++    auto load_step = [&](int c, uint4& q0, std::uint16_t& s0, uint4& q1, std::uint16_t& s1,
++                         std::uint32_t (&xv)[16]) {
++        q0 = df_ld_evict_first_u4(wrow0 + 16 * c, wpol);
++        s0 = df_ld_evict_first_u16(wsrow0 + 2 * c, wpol);
++        q1 = df_ld_evict_first_u4(wrow1 + 16 * c, wpol);
++        s1 = df_ld_evict_first_u16(wsrow1 + 2 * c, wpol);
++        if (xrow) {
++            const std::uint8_t* xp = reinterpret_cast<const std::uint8_t*>(xrow + 32 * c);
++#pragma unroll
++            for (int v = 0; v < 4; ++v) {
++                const uint4 xq = *reinterpret_cast<const uint4*>(xp + 16 * v);
++                xv[4 * v + 0]  = xq.x;
++                xv[4 * v + 1]  = xq.y;
++                xv[4 * v + 2]  = xq.z;
++                xv[4 * v + 3]  = xq.w;
++            }
++        } else {
++#pragma unroll
++            for (int v = 0; v < 16; ++v) xv[v] = 0u;
++        }
++    };
++
++    uint4 nq0, nq1;
++    std::uint16_t ns0, ns1;
++    std::uint32_t nx[16];
++    load_step(4 * warp + t, nq0, ns0, nq1, ns1, nx);
++
++    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++    for (int it = 0; it < kIters; ++it) {
++        const uint4 cq0         = nq0;
++        const std::uint16_t cs0 = ns0;
++        const uint4 cq1         = nq1;
++        const std::uint16_t cs1 = ns1;
++        std::uint32_t cx[16];
++#pragma unroll
++        for (int v = 0; v < 16; ++v) cx[v] = nx[v];
++        if (it + 1 < kIters) {
++            load_step(4 * (warp + (it + 1) * kWarps) + t, nq0, ns0, nq1, ns1, nx);
++        }
++        std::uint32_t a[16], b[16];
++        df_decode_nvfp4(cq0, cs0, a);
++        df_decode_nvfp4(cq1, cs1, b);
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            df_mma_bf16(d, a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], cx[2 * i],
++                        cx[2 * i + 1]);
++        }
++    }
++
++#pragma unroll
++    for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
++    __syncthreads();
++
++    if (warp == 0) {
++        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++        for (int ww = 0; ww < kWarps; ++ww)
++#pragma unroll
++            for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
++        const float f0 = row_scales[r0];
++        const float f1 = row_scales[r1];
++        const int n0   = 2 * t;
++        const int n1   = 2 * t + 1;
++        if (n0 < B) {
++            out[static_cast<std::int64_t>(n0) * N + r0] = __float2bfloat16_rn(s[0] * f0);
++            out[static_cast<std::int64_t>(n0) * N + r1] = __float2bfloat16_rn(s[2] * f1);
++        }
++        if (n1 < B) {
++            out[static_cast<std::int64_t>(n1) * N + r0] = __float2bfloat16_rn(s[1] * f0);
++            out[static_cast<std::int64_t>(n1) * N + r1] = __float2bfloat16_rn(s[3] * f1);
++        }
++    }
++}
++
++}  // namespace
++
++void dflash_quantize_bf16_to_nvfp4(const __nv_bfloat16* src, std::int32_t N, std::int32_t K,
++                                   bool interleave_halves, std::uint8_t* dst_codes,
++                                   std::uint8_t* dst_scales, float* dst_row_scales,
++                                   cudaStream_t stream) {
++    if (N <= 0 || K <= 0 || (K % 16) != 0) {
++        throw std::invalid_argument("dflash_quantize_bf16_to_nvfp4: invalid dimensions");
++    }
++    dflash_quantize_bf16_to_nvfp4_kernel<<<dim3(unsigned(N)), 256, 0, stream>>>(
++        src, int(N), int(K), interleave_halves, dst_codes, dst_scales, dst_row_scales);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++void dflash_mlp_gate_up_nvfp4_swiglu(const __nv_bfloat16* x, std::int32_t B,
++                                     const std::uint8_t* codes, const std::uint8_t* scales,
++                                     const float* row_scales, __nv_bfloat16* out,
++                                     cudaStream_t stream) {
++    if (B <= 0 || B > 8) {
++        throw std::invalid_argument("dflash_mlp_gate_up_nvfp4_swiglu: B must be 1..8");
++    }
++    dflash_mlp_gate_up_nvfp4_swiglu_kernel<<<dim3(12288 / 16), 128, 0, stream>>>(
++        x, int(B), codes, scales, row_scales, out);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++void dflash_mlp_down_nvfp4(const __nv_bfloat16* x, std::int32_t B, const std::uint8_t* codes,
++                           const std::uint8_t* scales, const float* row_scales,
++                           __nv_bfloat16* out, cudaStream_t stream) {
++    if (B <= 0 || B > 8) {
++        throw std::invalid_argument("dflash_mlp_down_nvfp4: B must be 1..8");
++    }
++    dflash_mlp_down_nvfp4_kernel<<<dim3(2048 / 16), 256, 0, stream>>>(
++        x, int(B), codes, scales, row_scales, out);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++void dflash_linear_k2048_nvfp4(const __nv_bfloat16* x, std::int32_t B, const std::uint8_t* codes,
++                               const std::uint8_t* scales, const float* row_scales, std::int32_t N,
++                               __nv_bfloat16* out, cudaStream_t stream) {
++    if (B <= 0 || B > 8 || (N % 16) != 0) {
++        throw std::invalid_argument("dflash_linear_k2048_nvfp4: invalid B or N");
++    }
++    dflash_linear_k2048_nvfp4_kernel<<<dim3(unsigned(N / 16)), 128, 0, stream>>>(
++        x, int(B), codes, scales, row_scales, int(N), out);
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+diff --git a/src/kernels/dflash/dflash.h b/src/kernels/dflash/dflash.h
+index f581055..37aab5c 100644
+--- a/src/kernels/dflash/dflash.h
++++ b/src/kernels/dflash/dflash.h
+@@ -154,4 +154,41 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
+                               std::int32_t* drafts_out, DraftDistribution* dists_out,
+                               cudaStream_t stream);
+ 
++// Quantizes `rows` selected rows of FP8 lm_head [vocab][2048] into NVFP4 E2M1 (group size 16)
++// for a 2x-larger L2-resident draft head (e.g. 65536 rows = 72 MiB < 96 MiB L2).
++void dflash_quantize_draft_head_nvfp4(const std::uint8_t* lm_codes, const __nv_bfloat16* lm_scales,
++                                      const std::int32_t* vocab, std::int32_t rows,
++                                      std::uint8_t* dst_codes, std::uint8_t* dst_scales,
++                                      float* dst_row_scales, cudaStream_t stream);
++
++// L2-resident NVFP4 draft head GEMM: x BF16 [rows][2048] x W_nvfp4 [N][2048]^T -> logits FP32 [rows][N].
++// Supports 1 <= rows <= 8, N multiple of 16.
++void dflash_draft_head_nvfp4(const __nv_bfloat16* x, std::int32_t rows,
++                             const std::uint8_t* codes, const std::uint8_t* scales,
++                             const float* row_scales, std::int32_t N, float* logits,
++                             cudaStream_t stream);
++
++// Quantizes BF16 matrix [N][K] to NVFP4 E2M1 (group size 16). If `interleave_halves == true`,
++// row 2*j comes from src row j and row 2*j+1 comes from src row N/2 + j (interleaved gate|up).
++void dflash_quantize_bf16_to_nvfp4(const __nv_bfloat16* src, std::int32_t N, std::int32_t K,
++                                   bool interleave_halves, std::uint8_t* dst_codes,
++                                   std::uint8_t* dst_scales, float* dst_row_scales,
++                                   cudaStream_t stream);
++
++// DFlash2 NVFP4 MLP gate|up (interleaved [12288][2048]) + fused SwiGLU -> BF16 [B][6144].
++void dflash_mlp_gate_up_nvfp4_swiglu(const __nv_bfloat16* x, std::int32_t B,
++                                     const std::uint8_t* codes, const std::uint8_t* scales,
++                                     const float* row_scales, __nv_bfloat16* out,
++                                     cudaStream_t stream);
++
++// DFlash2 NVFP4 MLP down_proj ([2048][6144]) -> BF16 [B][2048].
++void dflash_mlp_down_nvfp4(const __nv_bfloat16* x, std::int32_t B, const std::uint8_t* codes,
++                           const std::uint8_t* scales, const float* row_scales,
++                           __nv_bfloat16* out, cudaStream_t stream);
++
++// Generic DFlash2 NVFP4 linear (K=2048, N multiple of 16, 1 <= B <= 8) -> BF16 [B][N].
++void dflash_linear_k2048_nvfp4(const __nv_bfloat16* x, std::int32_t B, const std::uint8_t* codes,
++                               const std::uint8_t* scales, const float* row_scales, std::int32_t N,
++                               __nv_bfloat16* out, cudaStream_t stream);
++
+ }  // namespace qwengine::kernels
+diff --git a/src/kernels/ple/ple.cu b/src/kernels/ple/ple.cu
+index f534826..7f3a870 100644
+--- a/src/kernels/ple/ple.cu
++++ b/src/kernels/ple/ple.cu
+@@ -61,6 +61,56 @@ __launch_bounds__(kDequantThreads) __global__
+         *reinterpret_cast<const uint4*>(out);
+ }
+ 
++// One CTA per token: 256 threads = 16 heads x 16 threads/head (8 contiguous FP8 bytes/thread = 128 B/head).
++__launch_bounds__(kDequantThreads) __global__
++    void ple_dequant_vram_fp8_kernel(PleVramTable tbl, const std::int32_t* __restrict__ tokens,
++                                     const std::int32_t* __restrict__ history_dev,
++                                     std::int32_t prev1_host, std::int32_t prev2_host,
++                                     __nv_bfloat16* __restrict__ E) {
++    pdl_trigger();
++    const int t   = static_cast<int>(blockIdx.x);
++    const int tid = static_cast<int>(threadIdx.x);
++    const int h   = tid >> 4;   // 0..15
++    const int c   = tid & 15;   // 0..15 -> 8 bytes
++
++    const std::int32_t prev1 = history_dev ? history_dev[0] : prev1_host;
++    const std::int32_t prev2 = history_dev ? history_dev[1] : prev2_host;
++    const std::int32_t x0    = tokens[t];
++    const std::int32_t p1    = (t == 0) ? prev1 : tokens[t - 1];
++    const std::int32_t p2    = (t == 0) ? prev2 : ((t == 1) ? prev1 : tokens[t - 2]);
++    const std::int32_t h1    = p1;
++    const std::int32_t h2    = (p1 == tbl.eos) ? tbl.eos : p2;
++
++    const std::int64_t mixed2 = (static_cast<std::int64_t>(x0) * tbl.multipliers[0]) ^
++                                (static_cast<std::int64_t>(h1) * tbl.multipliers[1]);
++    const std::int64_t mixed =
++        (h < 8) ? mixed2 : (mixed2 ^ (static_cast<std::int64_t>(h2) * tbl.multipliers[2]));
++    const std::uint64_t row =
++        static_cast<std::uint64_t>(mixed % tbl.head_sizes[h] + tbl.head_offsets[h]);
++
++    const std::uint8_t* src = tbl.table + row * dims::kPleRowBytes + c * 8;
++    const uint2 q           = __ldg(reinterpret_cast<const uint2*>(src));
++    pdl_wait();
++
++    const float scale            = tbl.weight_scale;
++    const std::uint32_t words[2] = {q.x, q.y};
++    __align__(16) __nv_bfloat16 out[8];
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        __nv_fp8x2_e4m3 lo, hi;
++        lo.__x         = static_cast<__nv_fp8x2_storage_t>(words[i] & 0xffffu);
++        hi.__x         = static_cast<__nv_fp8x2_storage_t>(words[i] >> 16);
++        const float2 a = static_cast<float2>(lo);
++        const float2 b = static_cast<float2>(hi);
++        out[4 * i + 0] = __float2bfloat16_rn(a.x * scale);
++        out[4 * i + 1] = __float2bfloat16_rn(a.y * scale);
++        out[4 * i + 2] = __float2bfloat16_rn(b.x * scale);
++        out[4 * i + 3] = __float2bfloat16_rn(b.y * scale);
++    }
++    *reinterpret_cast<uint4*>(E + static_cast<std::int64_t>(t) * kHidden + tid * 8) =
++        *reinterpret_cast<const uint4*>(out);
++}
++
+ // ---------------------------------------------------------------- ple_mix
+ 
+ inline constexpr int kMixThreads   = 256;
+@@ -256,6 +306,19 @@ void ple_dequant(const std::uint8_t* rows, std::int32_t T, float weight_scale, _
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++void ple_dequant_vram(const PleVramTable& tbl, const std::int32_t* tokens, std::int32_t T,
++                      const std::int32_t* history_dev, std::int32_t prev1_host,
++                      std::int32_t prev2_host, __nv_bfloat16* E, cudaStream_t stream) {
++    if (T == 0) { return; }
++    if (tbl.table == nullptr || reinterpret_cast<std::uintptr_t>(E) % 16 != 0) {
++        throw std::invalid_argument("ple_dequant_vram: null table or misaligned E");
++    }
++    CUDA_CHECK(pdl_launch(ple_dequant_vram_fp8_kernel, dim3(static_cast<unsigned int>(T)),
++                          dim3(kDequantThreads), 0, stream, tbl, tokens, history_dev, prev1_host,
++                          prev2_host, E));
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ std::size_t ple_mix_workspace_bytes(std::int32_t T) {
+     return align_up<256>(static_cast<std::size_t>(T) * dims::kStreams * sizeof(float));
+ }
+diff --git a/src/kernels/ple/ple.h b/src/kernels/ple/ple.h
+index b4cb82a..a61f861 100644
+--- a/src/kernels/ple/ple.h
++++ b/src/kernels/ple/ple.h
+@@ -27,6 +27,22 @@ namespace qwengine::kernels {
+ void ple_dequant(const std::uint8_t* rows, std::int32_t T, float weight_scale, __nv_bfloat16* E,
+                  cudaStream_t stream);
+ 
++struct PleVramTable {
++    const std::uint8_t* table   = nullptr;  // contiguous [total_rows][128] FP8 E4M3 in VRAM
++    std::int64_t multipliers[3] = {};
++    std::int64_t head_sizes[16] = {};
++    std::int64_t head_offsets[16] = {};
++    std::int32_t eos            = 248044;
++    float weight_scale          = 1.0f;
++};
++
++// GPU-side n-gram hash + gather + FP8->BF16 dequant directly from VRAM-resident PLE table.
++// `history_dev` (if non-null) points to device [prev1, prev2] (for CUDA graphs); otherwise
++// `prev1_host` / `prev2_host` are used (for eager prefill).
++void ple_dequant_vram(const PleVramTable& tbl, const std::int32_t* tokens, std::int32_t T,
++                      const std::int32_t* history_dev, std::int32_t prev1_host,
++                      std::int32_t prev2_host, __nv_bfloat16* E, cudaStream_t stream);
++
+ struct PleMixWeights {
+     const float* norm_key    = nullptr; // [8192] (1+w)
+     const float* norm_query  = nullptr; // [8192] (1+w)
+diff --git a/src/model/config.cpp b/src/model/config.cpp
+index 44b05a2..b083aa6 100644
+--- a/src/model/config.cpp
++++ b/src/model/config.cpp
+@@ -92,7 +92,8 @@ ModelConfig ModelConfig::from_model_dir(const std::filesystem::path& model_dir)
+     expect(get<std::int32_t>(c, "full_attention_interval"), kAttentionInterval,
+            "full_attention_interval");
+     for (int i = 0; i < kLayers; ++i) {
+-        const bool qsa = types[std::size_t(i)] == "full_attention";
++        const bool qsa =
++            types[std::size_t(i)] == "full_attention" || types[std::size_t(i)] == "indexed_attention";
+         if (!qsa && types[std::size_t(i)] != "linear_attention") {
+             fail("unknown layer type '" + types[std::size_t(i)] + "'");
+         }
+diff --git a/src/model/dflash_weights.cpp b/src/model/dflash_weights.cpp
+index cccd3c1..b22f067 100644
+--- a/src/model/dflash_weights.cpp
++++ b/src/model/dflash_weights.cpp
+@@ -10,6 +10,8 @@
+ 
+ #include <chrono>
+ #include <cmath>
++#include <cstdlib>
++#include <cstring>
+ #include <fstream>
+ #include <stdexcept>
+ #include <string>
+@@ -88,13 +90,17 @@ DFlashConfig parse_config(const std::filesystem::path& dir) {
+ 
+ struct PlanItem {
+     bool is_fp8 = false;
++    bool is_nvfp4_mlp = false;
++    bool interleave_halves = false;
+     std::int32_t n = 0;
+     std::int32_t k = 0;
+     std::vector<std::string> srcs;
+     std::uint64_t code_off  = 0;
+     std::uint64_t scale_off = 0;
++    std::uint64_t row_scale_off = 0;
+     std::uint64_t bf16_off  = 0;
+     Fp8Weight* fp8_dst      = nullptr;
++    Nvfp4DraftHead* nvfp4_dst = nullptr;
+     const __nv_bfloat16** ptr_dst = nullptr;
+     Bf16Weight* bf16_dst    = nullptr;
+ };
+@@ -130,8 +136,13 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
+     SafetensorsModel sf(dflash_dir);
+ 
+     std::vector<PlanItem> plan;
+-    std::uint64_t fp8_cur  = 0;
+-    std::uint64_t bf16_cur = 0;
++    std::uint64_t fp8_cur   = 0;
++    std::uint64_t bf16_cur  = 0;
++    std::uint64_t nvfp4_cur = 0;
++    bool use_nvfp4_mlp      = !dense_bf16;
++    if (const char* env = std::getenv("QWENGINE_DFLASH_NVFP4_MLP")) {
++        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0) use_nvfp4_mlp = false;
++    }
+     auto alloc_fp8 = [&](std::uint64_t bytes) {
+         const std::uint64_t off = align_up(fp8_cur);
+         fp8_cur                 = off + bytes;
+@@ -142,6 +153,11 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
+         bf16_cur                = off + bytes;
+         return off;
+     };
++    auto alloc_nvfp4 = [&](std::uint64_t bytes) {
++        const std::uint64_t off = align_up(nvfp4_cur);
++        nvfp4_cur               = off + bytes;
++        return off;
++    };
+ 
+     auto add_fp8 = [&](Fp8Weight* dst, std::int32_t n, std::int32_t k,
+                        std::vector<std::string> srcs) {
+@@ -202,8 +218,29 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
+                 {p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight",
+                  p + "self_attn.v_proj.weight"});
+         add_fp8(&L.o_proj, H, H, {p + "self_attn.o_proj.weight"});
+-        add_fp8(&L.gate_up_proj, 2 * I, H, {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"});
+-        add_fp8(&L.down_proj, H, I, {p + "mlp.down_proj.weight"});
++        if (use_nvfp4_mlp) {
++            auto add_nvfp4 = [&](Nvfp4DraftHead* dst, std::int32_t n, std::int32_t k,
++                                 bool interleave, std::vector<std::string> srcs) {
++                PlanItem it;
++                it.is_nvfp4_mlp      = true;
++                it.interleave_halves = interleave;
++                it.n                 = n;
++                it.k                 = k;
++                it.srcs              = std::move(srcs);
++                it.code_off          = alloc_nvfp4(std::uint64_t(n) * std::uint64_t(k / 2));
++                it.scale_off         = alloc_nvfp4(std::uint64_t(n) * std::uint64_t(k / 16));
++                it.row_scale_off     = alloc_nvfp4(std::uint64_t(n) * sizeof(float));
++                it.nvfp4_dst         = dst;
++                plan.push_back(std::move(it));
++            };
++            add_nvfp4(&L.gate_up_nvfp4, 2 * I, H, true,
++                      {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"});
++            add_nvfp4(&L.down_nvfp4, H, I, false, {p + "mlp.down_proj.weight"});
++        } else {
++            add_fp8(&L.gate_up_proj, 2 * I, H,
++                    {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"});
++            add_fp8(&L.down_proj, H, I, {p + "mlp.down_proj.weight"});
++        }
+     }
+ 
+     add_bf16_mat(&w.selector_.hidden_projection, kernels::kDflashSelectorRank, H,
+@@ -213,10 +250,12 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
+     add_bf16_ptr(&w.selector_.successor_codebook, dims::kVocab, kernels::kDflashSelectorRank,
+                  "candidate_selector.successor_codebook");
+ 
+-    w.fp8_  = DeviceBuffer(fp8_cur);
+-    w.bf16_ = DeviceBuffer(bf16_cur);
+-    auto* fp8_base  = static_cast<std::uint8_t*>(w.fp8_.p);
+-    auto* bf16_base = static_cast<std::uint8_t*>(w.bf16_.p);
++    w.fp8_   = DeviceBuffer(fp8_cur);
++    w.bf16_  = DeviceBuffer(bf16_cur);
++    if (nvfp4_cur > 0) w.nvfp4_ = DeviceBuffer(nvfp4_cur);
++    auto* fp8_base   = static_cast<std::uint8_t*>(w.fp8_.p);
++    auto* bf16_base  = static_cast<std::uint8_t*>(w.bf16_.p);
++    auto* nvfp4_base = static_cast<std::uint8_t*>(w.nvfp4_.p);
+ 
+     std::size_t max_elems = 0;
+     for (const auto& it : plan) {
+@@ -231,7 +270,20 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
+         auto* h_ptr              = static_cast<std::uint16_t*>(h_stage.data());
+         read_bf16_concat(sf, it.srcs, elems, h_ptr, w.bytes_read_);
+ 
+-        if (it.is_fp8) {
++        if (it.is_nvfp4_mlp) {
++            auto* d_src = static_cast<__nv_bfloat16*>(d_stage.p);
++            CUDA_CHECK(cudaMemcpyAsync(d_src, h_ptr, bytes, cudaMemcpyHostToDevice, stream));
++            auto* codes      = nvfp4_base + it.code_off;
++            auto* scales     = nvfp4_base + it.scale_off;
++            auto* row_scales = reinterpret_cast<float*>(nvfp4_base + it.row_scale_off);
++            kernels::dflash_quantize_bf16_to_nvfp4(d_src, it.n, it.k, it.interleave_halves, codes,
++                                                   scales, row_scales, stream);
++            it.nvfp4_dst->codes      = codes;
++            it.nvfp4_dst->scales     = scales;
++            it.nvfp4_dst->row_scales = row_scales;
++            it.nvfp4_dst->n          = it.n;
++            it.nvfp4_dst->k          = it.k;
++        } else if (it.is_fp8) {
+             auto* d_src = dense_bf16 ? reinterpret_cast<__nv_bfloat16*>(bf16_base + it.bf16_off)
+                                      : static_cast<__nv_bfloat16*>(d_stage.p);
+             CUDA_CHECK(cudaMemcpyAsync(d_src, h_ptr, bytes, cudaMemcpyHostToDevice, stream));
+@@ -269,10 +321,11 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
+ 
+     const double secs =
+         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+-    spdlog::info("loaded DFlash2 ({}) in {:.2f}s: {:.1f} MiB VRAM (fp8 {:.1f} + bf16 {:.1f}), "
++    spdlog::info("loaded DFlash2 ({}) in {:.2f}s: {:.1f} MiB VRAM (fp8 {:.1f} + nvfp4 {:.1f} + bf16 {:.1f}), "
+                  "taps=[{},{},{},{},{}], block={}, window={}, causal={}",
+                  dflash_dir.filename().string(), secs, double(w.vram_bytes()) / double(1 << 20),
+-                 double(w.fp8_.bytes) / double(1 << 20), double(w.bf16_.bytes) / double(1 << 20),
++                 double(w.fp8_.bytes) / double(1 << 20), double(w.nvfp4_.bytes) / double(1 << 20),
++                 double(w.bf16_.bytes) / double(1 << 20),
+                  w.cfg_.target_layer_ids[0], w.cfg_.target_layer_ids[1], w.cfg_.target_layer_ids[2],
+                  w.cfg_.target_layer_ids[3], w.cfg_.target_layer_ids[4], w.cfg_.block_size,
+                  w.cfg_.sliding_window, w.cfg_.is_causal);
+diff --git a/src/model/dflash_weights.h b/src/model/dflash_weights.h
+index c802b2c..16acd5b 100644
+--- a/src/model/dflash_weights.h
++++ b/src/model/dflash_weights.h
+@@ -57,6 +57,10 @@ struct DFlashLayerWeights {
+     Fp8Weight o_proj;        // [2048, 2048]
+     Fp8Weight gate_up_proj;  // [12288, 2048] = gate [6144] | up [6144]
+     Fp8Weight down_proj;     // [2048, 6144]
++    Nvfp4DraftHead qkv_nvfp4;      // optional NVFP4 [2560, 2048]
++    Nvfp4DraftHead o_nvfp4;        // optional NVFP4 [2048, 2048]
++    Nvfp4DraftHead gate_up_nvfp4;  // optional interleaved NVFP4 [12288, 2048]
++    Nvfp4DraftHead down_nvfp4;     // optional NVFP4 [2048, 6144]
+ };
+ 
+ struct DFlashSelectorWeights {
+@@ -83,7 +87,9 @@ public:
+         return layers_.at(std::size_t(i));
+     }
+     [[nodiscard]] const DFlashSelectorWeights& selector() const noexcept { return selector_; }
+-    [[nodiscard]] std::uint64_t vram_bytes() const noexcept { return fp8_.bytes + bf16_.bytes; }
++    [[nodiscard]] std::uint64_t vram_bytes() const noexcept {
++        return fp8_.bytes + bf16_.bytes + nvfp4_.bytes;
++    }
+     [[nodiscard]] std::uint64_t bytes_read() const noexcept { return bytes_read_; }
+ 
+     // Returns tap slot 0..4 if main decoder layer `l` is a capture site (`target_layer_ids[s] + 1`),
+@@ -99,6 +105,7 @@ private:
+     DFlashConfig cfg_;
+     DeviceBuffer fp8_;
+     DeviceBuffer bf16_;
++    DeviceBuffer nvfp4_;
+     Fp8Weight fc_;
+     const __nv_bfloat16* hidden_norm_ = nullptr;
+     const __nv_bfloat16* norm_        = nullptr;
+diff --git a/src/model/forward.cpp b/src/model/forward.cpp
+index f3edc90..637b88c 100644
+--- a/src/model/forward.cpp
++++ b/src/model/forward.cpp
+@@ -44,6 +44,7 @@ Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
+     if (ctx_.aux_stream && !ctx_.dense_bf16 && ctx_.fp8_path != k::Fp8LinearPath::A8) {
+         check(cudaEventCreateWithFlags(&aux_fork_, cudaEventDisableTiming), "aux fork event");
+         check(cudaEventCreateWithFlags(&aux_join_, cudaEventDisableTiming), "aux join event");
++        check(cudaEventCreateWithFlags(&router_done_, cudaEventDisableTiming), "router done event");
+     }
+ }
+ 
+@@ -52,6 +53,7 @@ Forward::~Forward() {
+     if (bg_join_) cudaEventDestroy(bg_join_);
+     if (aux_fork_) cudaEventDestroy(aux_fork_);
+     if (aux_join_) cudaEventDestroy(aux_join_);
++    if (router_done_) cudaEventDestroy(router_done_);
+ }
+ 
+ cudaStream_t Forward::fork_background(cudaStream_t s) {
+@@ -135,6 +137,12 @@ void Forward::lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cud
+ 
+ void Forward::draft_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s) {
+     if (rows > ctx_.ws->options.logit_rows) throw std::invalid_argument("draft_head: too many rows");
++    const auto& nvh = ctx_.weights->nvfp4_draft_head();
++    if (nvh.codes != nullptr && !ctx_.dense_bf16) {
++        k::dflash_draft_head_nvfp4(mix, rows, nvh.codes, nvh.scales, nvh.row_scales, nvh.n, logits,
++                                   s);
++        return;
++    }
+     if (!ctx_.weights->draft_head().codes) throw std::logic_error("draft_head: no draft vocabulary");
+     dense(mix, rows, ctx_.weights->draft_head(), k::linear_store_f32(logits), s);
+ }
+@@ -142,7 +150,12 @@ void Forward::draft_head(const __nv_bfloat16* mix, int32_t rows, float* logits,
+ void Forward::ple(const StepIo& io, cudaStream_t s) {
+     Workspace& ws       = *ctx_.ws;
+     const PleWeights& w = ctx_.weights->ple();
+-    k::ple_dequant(ctx_.ple_rows, io.T, ctx_.ple_weight_scale, ws.E, s);
++    if (ctx_.ple_vram.table != nullptr) {
++        k::ple_dequant_vram(ctx_.ple_vram, io.tokens, io.T, io.ple_history, io.ple_prev1,
++                            io.ple_prev2, ws.E, s);
++    } else {
++        k::ple_dequant(ctx_.ple_rows, io.T, ctx_.ple_weight_scale, ws.E, s);
++    }
+     const cudaStream_t aux = fork_aux(io, s);
+     if (aux) {
+         dense(ws.E, io.T, w.value, k::linear_store_bf16(ws.V), aux);
+@@ -276,17 +289,28 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
+               "moe ablate zero");
+         target_X = ws.X_mtp;
+     }
+-    dense(ws.mix, T, w.router, k::linear_store_f32(ws.router), s);
+     if (io.pass == Pass::Prefill) {
++        dense(ws.mix, T, w.router, k::linear_store_f32(ws.router), s);
+         dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), s);
+         dense(ws.shared_h, T, w.shared_down,
+               k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterRows), s);
+         k::moe_prefill(ws.mix, ws.router, dims::kRouterRows, T, exp, ws.y_shared, ws.inj, target_X,
+                        ws.moe_prefill, s);
+     } else {
++        // Overlap shared_gate_up (depends only on ws.mix) with router GEMV on aux_stream;
++        // shared_down waits on router_done_ so ws.router[256] is settled before SharedScale.
+         const cudaStream_t aux    = fork_aux(io, s);
+         const cudaStream_t shared = aux ? aux : s;
+-        dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
++        if (aux) {
++            dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
++        }
++        dense(ws.mix, T, w.router, k::linear_store_f32(ws.router), s);
++        if (aux) {
++            check(cudaEventRecord(router_done_, s), "router done record");
++            check(cudaStreamWaitEvent(shared, router_done_, 0), "router done wait");
++        } else {
++            dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
++        }
+         dense(ws.shared_h, T, w.shared_down,
+               k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterRows),
+               shared);
+@@ -496,14 +520,24 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
+               k::linear_store_bf16(ws.dflash_conv_proj), s);
+         k::dflash_conv_prepare(ws.dflash_n, ws.dflash_conv_proj, L.attention_conv.base_kernel, B,
+                                ws.dflash_conv_in, s);
+-        dense(ws.dflash_conv_in, B, L.qkv_proj, k::linear_store_bf16(ws.dflash_qkv), s);
++        if (L.qkv_nvfp4.codes != nullptr && !ctx_.dense_bf16) {
++            k::dflash_linear_k2048_nvfp4(ws.dflash_conv_in, B, L.qkv_nvfp4.codes, L.qkv_nvfp4.scales,
++                                         L.qkv_nvfp4.row_scales, L.qkv_nvfp4.n, ws.dflash_qkv, s);
++        } else {
++            dense(ws.dflash_conv_in, B, L.qkv_proj, k::linear_store_bf16(ws.dflash_qkv), s);
++        }
+         k::dflash_qk_norm_rope(ws.dflash_qkv, L.q_norm, L.k_norm, ws.dflash_frontier, B,
+                                cfg.rms_norm_eps, ws.dflash_q, ws.dflash_k, ws.dflash_v, s);
+         k::dflash_swa_attention(ws.dflash_q, ws.dflash_k, ws.dflash_v, st.dflash_k_ring(l),
+                                 st.dflash_v_ring(l), ws.dflash_frontier, B, cfg.sliding_window,
+                                 k::kDflashRingCapacity, cfg.is_causal, ws.dflash_attn_out,
+                                 ws.dflash_attn_ws, s);
+-        dense(ws.dflash_attn_out, B, L.o_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
++        if (L.o_nvfp4.codes != nullptr && !ctx_.dense_bf16) {
++            k::dflash_linear_k2048_nvfp4(ws.dflash_attn_out, B, L.o_nvfp4.codes, L.o_nvfp4.scales,
++                                         L.o_nvfp4.row_scales, L.o_nvfp4.n, ws.dflash_sub_out, s);
++        } else {
++            dense(ws.dflash_attn_out, B, L.o_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
++        }
+         k::dflash_conv_finish_add_rmsnorm(ws.dflash_sub_out, ws.dflash_conv_proj,
+                                           L.attention_conv.base_kernel, ws.dflash_x,
+                                           L.post_attention_layernorm, B, 0, cfg.rms_norm_eps,
+@@ -513,8 +547,16 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
+               k::linear_store_bf16(ws.dflash_conv_proj), s);
+         k::dflash_conv_prepare(ws.dflash_n, ws.dflash_conv_proj, L.mlp_conv.base_kernel, B,
+                                ws.dflash_conv_in, s);
+-        dense(ws.dflash_conv_in, B, L.gate_up_proj, k::linear_swiglu(ws.dflash_mlp_h), s);
+-        dense(ws.dflash_mlp_h, B, L.down_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
++        if (L.gate_up_nvfp4.codes != nullptr && !ctx_.dense_bf16) {
++            k::dflash_mlp_gate_up_nvfp4_swiglu(ws.dflash_conv_in, B, L.gate_up_nvfp4.codes,
++                                               L.gate_up_nvfp4.scales, L.gate_up_nvfp4.row_scales,
++                                               ws.dflash_mlp_h, s);
++            k::dflash_mlp_down_nvfp4(ws.dflash_mlp_h, B, L.down_nvfp4.codes, L.down_nvfp4.scales,
++                                     L.down_nvfp4.row_scales, ws.dflash_sub_out, s);
++        } else {
++            dense(ws.dflash_conv_in, B, L.gate_up_proj, k::linear_swiglu(ws.dflash_mlp_h), s);
++            dense(ws.dflash_mlp_h, B, L.down_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
++        }
+         const bool last_layer          = (l + 1 == k::kDflashLayers);
+         const __nv_bfloat16* next_norm = last_layer ? df.norm() : df.layer(l + 1).input_layernorm;
+         k::dflash_conv_finish_add_rmsnorm(ws.dflash_sub_out, ws.dflash_conv_proj,
+@@ -523,8 +565,8 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
+     }
+ 
+     // ws.dflash_n[0..6] now holds the 7 final normalized mask hidden states.
+-    const bool use_short = use_draft_head && ctx_.weights->draft_head().codes != nullptr;
+-    const int32_t vocab  = use_short ? ctx_.weights->draft_head().n : dims::kVocab;
++    const bool use_short = use_draft_head && ctx_.weights->has_draft_head();
++    const int32_t vocab  = use_short ? ctx_.weights->draft_head_rows() : dims::kVocab;
+     const int32_t* idmap = use_short ? ctx_.weights->draft_vocab() : nullptr;
+ 
+     StepIo fake_io;
+diff --git a/src/model/forward.h b/src/model/forward.h
+index 7ecad3f..7d1f63c 100644
+--- a/src/model/forward.h
++++ b/src/model/forward.h
+@@ -7,6 +7,7 @@
+ #include "kernels/head/head.h"
+ #include "kernels/linear/linear.h"
+ #include "kernels/moe/moe.h"
++#include "kernels/ple/ple.h"
+ #include "model/dflash_weights.h"
+ #include "model/state.h"
+ #include "model/weights.h"
+@@ -39,12 +40,16 @@ struct RuntimeAblation {
+ enum class Pass : uint8_t { Prefill, Decode, Verify };
+ 
+ struct StepIo {
+-    int32_t T                = 0;
+-    const int32_t* tokens    = nullptr;  // device [T]
+-    const int32_t* positions = nullptr;  // device [T], consecutive
+-    Pass pass                = Pass::Prefill;
++    int32_t T                  = 0;
++    const int32_t* tokens      = nullptr;  // device [T]
++    const int32_t* positions   = nullptr;  // device [T], consecutive
++    Pass pass                  = Pass::Prefill;
+     // Prefill only: host copy of positions[T-1] (sizes the indexer score grid).
+-    int32_t last_position    = 0;
++    int32_t last_position      = 0;
++    // VRAM-resident PLE n-gram history: device [prev1, prev2] (for CUDA graphs) or host scalars.
++    const int32_t* ple_history = nullptr;
++    int32_t ple_prev1          = dims::kEosToken;
++    int32_t ple_prev2          = dims::kEosToken;
+ };
+ 
+ struct ForwardContext {
+@@ -53,6 +58,7 @@ struct ForwardContext {
+     Workspace* ws                        = nullptr;
+     const uint8_t* ple_rows              = nullptr;  // device-visible staged FP8 n-gram rows
+     float ple_weight_scale               = 1.0f;
++    kernels::PleVramTable ple_vram{};                // non-null table -> GPU-side VRAM PLE gather
+     bool dense_bf16                      = false;
+     kernels::Fp8LinearPath fp8_path      = kernels::Fp8LinearPath::Auto;
+     kernels::CublasLtContext* cublas     = nullptr;
+@@ -127,11 +133,12 @@ private:
+     void join_aux(cudaStream_t s);
+ 
+     ForwardContext ctx_;
+-    cudaEvent_t bg_fork_  = nullptr;
+-    cudaEvent_t bg_join_  = nullptr;
+-    bool bg_pending_      = false;
+-    cudaEvent_t aux_fork_ = nullptr;
+-    cudaEvent_t aux_join_ = nullptr;
++    cudaEvent_t bg_fork_     = nullptr;
++    cudaEvent_t bg_join_     = nullptr;
++    bool bg_pending_         = false;
++    cudaEvent_t aux_fork_    = nullptr;
++    cudaEvent_t aux_join_    = nullptr;
++    cudaEvent_t router_done_ = nullptr;
+     std::function<void(int32_t, int32_t, int32_t)> gr_read_hook_;
+ };
+ 
+diff --git a/src/model/runtime.cpp b/src/model/runtime.cpp
+index 70cfa56..c427c0d 100644
+--- a/src/model/runtime.cpp
++++ b/src/model/runtime.cpp
+@@ -63,11 +63,20 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
+         }
+ 
+         if (options_.mtp || (has_dflash && options_.dflash_use_draft_head)) {
++            bool use_nvfp4_head = has_dflash && !options_.dense_bf16;
++            if (const char* env = std::getenv("QWENGINE_DFLASH_NVFP4_HEAD")) {
++                if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0) {
++                    use_nvfp4_head = false;
++                } else if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0) {
++                    use_nvfp4_head = !options_.dense_bf16;
++                }
++            }
+             const std::filesystem::path vocab_path = options_.model_dir / "draft-vocab.bin";
+             std::error_code ec;
+             const auto bytes = std::filesystem::file_size(vocab_path, ec);
+             std::vector<int32_t> vocab;
+-            if (!ec && (bytes == 32768 * sizeof(int32_t) || bytes == 49152 * sizeof(int32_t))) {
++            if (!use_nvfp4_head && !ec &&
++                (bytes == 32768 * sizeof(int32_t) || bytes == 49152 * sizeof(int32_t))) {
+                 vocab.resize(bytes / sizeof(int32_t));
+                 std::ifstream in(vocab_path, std::ios::binary);
+                 if (!in.read(reinterpret_cast<char*>(vocab.data()), std::streamsize(bytes))) {
+@@ -76,13 +85,19 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
+             } else {
+                 // Qwen4 BPE IDs 0..N-33 are ordered by merge frequency rank; append the 32 core
+                 // control/special tokens (248044..248075: <|endoftext|>, <|im_end|>, </think>,
+-                // <tool_call>, etc.). 32,768 rows (64 MiB) or 49,152 rows (96 MiB) stay L2-resident
+-                // on RTX 5090 while target verification always uses the full 248,320-row lm_head.
+-                int32_t draft_vocab_size = kDefaultDraftVocab;
++                // <tool_call>, etc.). NVFP4 draft head packs 65,536 rows in 72.3 MiB (< 96 MiB L2)
++                // while target verification always uses the untouched full 248,320-row FP8 lm_head.
++                int32_t draft_vocab_size = use_nvfp4_head ? 81920 : kDefaultDraftVocab;
+                 if (has_dflash) {
+                     if (const char* env = std::getenv("QWENGINE_DFLASH_DRAFT_VOCAB")) {
+                         const int v = std::atoi(env);
+-                        if (v == 32768 || v == 49152) draft_vocab_size = v;
++                        if (use_nvfp4_head) {
++                            if (v >= 16384 && v <= dims::kVocab && (v % 16) == 0) {
++                                draft_vocab_size = v;
++                            }
++                        } else if (v == 32768 || v == 49152) {
++                            draft_vocab_size = v;
++                        }
+                     }
+                 }
+                 constexpr int32_t kSpecialBase  = 248044;
+@@ -94,7 +109,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
+                     vocab[std::size_t(bpe_count + i)] = kSpecialBase + i;
+                 }
+             }
+-            weights_.build_draft_head(vocab, stream_);
++            if (use_nvfp4_head) {
++                weights_.build_nvfp4_draft_head(vocab, stream_);
++            } else {
++                weights_.build_draft_head(vocab, stream_);
++            }
+             if (has_dflash) {
+                 dflash_in_draft_vocab_.assign(dims::kVocab, 0);
+                 for (int32_t id : vocab) {
+@@ -105,8 +124,13 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
+                 dflash_supp_stage_ = std::make_unique<PinnedHostBuffer>(
+                     sizeof(int32_t) * (kernels::kDflashMaxSupplement + 4));
+             }
+-            spdlog::info("Draft head: {} draft-vocabulary rows ({:.1f} MiB){}", vocab.size(),
+-                         double(vocab.size()) * dims::kHidden / double(1 << 20),
++            const double head_mib =
++                use_nvfp4_head
++                    ? double(vocab.size()) * (dims::kHidden / 2 + dims::kHidden / 16 + 4) /
++                          double(1 << 20)
++                    : double(vocab.size()) * dims::kHidden / double(1 << 20);
++            spdlog::info("Draft head: {} draft-vocabulary rows ({:.1f} MiB {}){}", vocab.size(),
++                         head_mib, use_nvfp4_head ? "NVFP4 L2-pinned" : "FP8",
+                          has_dflash ? " + 512-token per-sequence supplement" : "");
+         }
+ 
+@@ -136,6 +160,9 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
+         ple_buf_       = MappedHostBuffer(ple_bytes);
+         input_staging_ = std::make_unique<PinnedHostBuffer>(
+             sizeof(int32_t) * (2 * std::size_t(options_.prefill_chunk) + 64));
++
++        // Upload the 19.07 GiB FP8 PLE table into GPU VRAM when ample free VRAM exists (e.g. 96 GB PRO 6000).
++        ple_store_->try_upload_to_vram(stream_, options_.read_threads);
+     } catch (const std::exception& e) {
+         const std::string what = e.what();
+         if (what.find("out of memory") != std::string::npos ||
+@@ -152,6 +179,15 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
+     ctx.ws               = &workspace_->get();
+     ctx.ple_rows         = ple_staging_device();
+     ctx.ple_weight_scale = ple_store_->weight_scale();
++    if (ple_store_->is_vram_resident()) {
++        const auto& pp      = ple_store_->params();
++        ctx.ple_vram.table  = ple_store_->vram_table();
++        std::memcpy(ctx.ple_vram.multipliers, pp.multipliers, sizeof(pp.multipliers));
++        std::memcpy(ctx.ple_vram.head_sizes, pp.head_sizes, sizeof(pp.head_sizes));
++        std::memcpy(ctx.ple_vram.head_offsets, pp.head_offsets, sizeof(pp.head_offsets));
++        ctx.ple_vram.eos          = pp.eos;
++        ctx.ple_vram.weight_scale = pp.weight_scale;
++    }
+     ctx.dense_bf16       = options_.dense_bf16;
+     ctx.fp8_path         = options_.fp8_path;
+     ctx.cublas           = cublas_.get();
+@@ -292,8 +328,12 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
+     CUDA_CHECK(cudaMemcpyAsync(w.positions, pos, sizeof(int32_t) * std::size_t(T),
+                                cudaMemcpyHostToDevice, stream_));
+ 
+-    // Gather FP8 PLE rows from host RAM/mmap into host-mapped pinned staging before layer 1.
+-    ple_store_->gather_tokens(tokens, T, history_, ple_staging_host());
++    // Gather FP8 PLE rows from host RAM/mmap unless the full table is VRAM-resident.
++    if (ple_store_->is_vram_resident()) {
++        ple_store_->add_lookups(static_cast<std::uint64_t>(T) * io::kNgramHeads);
++    } else {
++        ple_store_->gather_tokens(tokens, T, history_, ple_staging_host());
++    }
+ 
+     StepIo io;
+     io.T             = T;
+@@ -301,6 +341,8 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
+     io.positions     = w.positions;
+     io.pass          = Pass::Prefill;
+     io.last_position = p0 + T - 1;
++    io.ple_prev1     = history_.prev1;
++    io.ple_prev2     = history_.prev2;
+ 
+     forward_->embed(io, stream_);
+     if (hooks && hooks->after_layer) {
+@@ -390,7 +432,8 @@ std::string ModelRuntime::summary() const {
+       << "NVFP4 experts " << double(weights_.experts_vram_bytes()) / kGiB << " GiB, "
+       << "state " << double(state_->bytes()) / kGiB << " GiB, "
+       << "workspace " << double(workspace_->bytes()) / kGiB << " GiB, "
+-      << "PLE mmap " << double(ple_store_->table_bytes()) / kGiB << " GiB, "
++      << (ple_store_->is_vram_resident() ? "PLE vram " : "PLE mmap ")
++      << double(ple_store_->table_bytes()) / kGiB << " GiB, "
+       << "ctx " << options_.max_context << ", chunk " << options_.prefill_chunk << ", kv "
+       << (options_.kv == kernels::QsaKvFormat::K8V4   ? "k8v4"
+           : options_.kv == kernels::QsaKvFormat::K8V8 ? "k8v8"
+diff --git a/src/model/step_graph.cpp b/src/model/step_graph.cpp
+index 38a3e5a..b313fb6 100644
+--- a/src/model/step_graph.cpp
++++ b/src/model/step_graph.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cstdlib>
+ #include <cstring>
+ #include <stdexcept>
+ 
+@@ -183,10 +184,11 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
+     ModelState& st = rt_.state();
+     step_copy(in_dev_, in_mapped_, sizeof(StepInDev), s);
+     StepIo io;
+-    io.T         = T;
+-    io.tokens    = in_dev_->tokens;
+-    io.positions = in_dev_->positions;
+-    io.pass      = T == 1 ? Pass::Decode : Pass::Verify;
++    io.T           = T;
++    io.tokens      = in_dev_->tokens;
++    io.positions   = in_dev_->positions;
++    io.pass        = T == 1 ? Pass::Decode : Pass::Verify;
++    io.ple_history = in_dev_->ple_history;
+     fwd.embed(io, s);
+     for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
+     fwd.final_mixer(rt_.weights().mixer(), ws.X, T, ws.mix, s);
+@@ -221,7 +223,13 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
+         }
+         // 7680 fold tiles / 128 = 60 exact tiles/CTA (no tail wave); matches the faster ~255 us
+         // draft pass while leaving 42 SMs immediately available on RTX 5090.
+-        constexpr int32_t kBackgroundFoldCtas = 128;
++        static const int32_t kBackgroundFoldCtas = [] {
++            if (const char* env = std::getenv("QWENGINE_FOLD_CTAS")) {
++                const int v = std::atoi(env);
++                if (v >= 0 && v <= 512) return v;
++            }
++            return 128;
++        }();
+         const bool overlap_fold               = draft || dflash_;
+         const cudaStream_t bg                 = overlap_fold ? fwd.fork_background(s) : nullptr;
+         k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
+@@ -330,8 +338,10 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
+     in_host_->k          = k;
+     in_host_->length     = p0;
+     in_host_->seq        = seq;
+-    in_host_->draft_kind = mtp_drafts && k > 0 && k <= last_mtp_count_ &&
+-                           std::equal(drafts.begin(), drafts.end(), last_mtp_.begin());
++    in_host_->draft_kind     = mtp_drafts && k > 0 && k <= last_mtp_count_ &&
++                               std::equal(drafts.begin(), drafts.end(), last_mtp_.begin());
++    in_host_->ple_history[0] = rt_.ngram_history().prev1;
++    in_host_->ple_history[1] = rt_.ngram_history().prev2;
+ 
+     if (graph && !graphs_[std::size_t(T)]) {
+         auto& g = graphs_[std::size_t(T)];
+@@ -343,8 +353,12 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
+         CUDA_CHECK(cudaStreamSynchronize(s));
+     }
+     const auto t0 = std::chrono::steady_clock::now();
+-    // Gather T * 2048 B of FP8 PLE rows from mmap/RAM into host-mapped pinned memory before launch.
+-    rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(), rt_.ple_staging_host());
++    // Gather T * 2048 B of FP8 PLE rows from mmap/RAM unless VRAM-resident.
++    if (rt_.ple_store().is_vram_resident()) {
++        rt_.ple_store().add_lookups(static_cast<std::uint64_t>(T) * io::kNgramHeads);
++    } else {
++        rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(), rt_.ple_staging_host());
++    }
+     if (dflash_) {
+         rt_.note_dflash_tokens(std::span<const int32_t>(&anchor, 1));
+         rt_.sync_dflash_supplement(s);
+diff --git a/src/model/step_kernels.h b/src/model/step_kernels.h
+index 35473bd..e920df8 100644
+--- a/src/model/step_kernels.h
++++ b/src/model/step_kernels.h
+@@ -25,6 +25,8 @@ struct alignas(16) StepInDev {
+   int32_t length;                     // committed length (RNG position base)
+   uint32_t seq;                       // exchange sequence number
+   int32_t draft_kind;                 // 1: drafts are the previous step's MTP drafts d1..dk
++  int32_t ple_history[2];             // [prev1, prev2] for VRAM-resident GPU PLE gather
++  int32_t pad_[2];                    // keep sizeof(StepInDev) a multiple of 16
+ };
+ 
+ // Device-resident step outputs, stored to device-mapped host memory at the end of every graph.
+diff --git a/src/model/weights.cpp b/src/model/weights.cpp
+index ef3ed1a..8ad7cc6 100644
+--- a/src/model/weights.cpp
++++ b/src/model/weights.cpp
+@@ -3,6 +3,7 @@
+ #include "core/device.h"
+ #include "core/model_dims.h"
+ #include "kernels/common/math.h"
++#include "kernels/dflash/dflash.h"
+ #include "kernels/linear/linear.h"
+ #include "model/step_kernels.h"
+ 
+@@ -702,8 +703,36 @@ void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cuda
+                                cudaMemcpyHostToDevice, stream));
+     gather_fp8_rows(lm_head_.codes, lm_head_.scales, d_voc, rows, kHidden, codes, scales, stream);
+     CUDA_CHECK(cudaStreamSynchronize(stream));
+-    draft_head_  = {codes, scales, nullptr, rows, kHidden};
+-    draft_vocab_ = d_voc;
++    draft_head_       = {codes, scales, nullptr, rows, kHidden};
++    nvfp4_draft_head_ = {};
++    draft_vocab_      = d_voc;
++}
++
++void ModelWeights::build_nvfp4_draft_head(const std::vector<std::int32_t>& vocab,
++                                          cudaStream_t stream) {
++    if (vocab.empty()) return;
++    const std::int32_t rows = static_cast<std::int32_t>(vocab.size());
++    if ((rows % 16) != 0) {
++        throw std::invalid_argument("build_nvfp4_draft_head: vocab size must be a multiple of 16");
++    }
++    const std::uint64_t cb = align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden / 2));
++    const std::uint64_t sb = align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden / 16));
++    const std::uint64_t fb = align_up_u64(std::uint64_t(rows) * sizeof(float));
++    const std::uint64_t vb = align_up_u64(std::uint64_t(rows) * sizeof(std::int32_t));
++    draft_                 = DeviceBuffer(cb + sb + fb + vb);
++    auto* base             = static_cast<std::uint8_t*>(draft_.p);
++    auto* codes            = base;
++    auto* scales           = base + cb;
++    auto* row_scales       = reinterpret_cast<float*>(base + cb + sb);
++    auto* d_voc            = reinterpret_cast<std::int32_t*>(base + cb + sb + fb);
++    CUDA_CHECK(cudaMemcpyAsync(d_voc, vocab.data(), std::size_t(rows) * sizeof(std::int32_t),
++                               cudaMemcpyHostToDevice, stream));
++    kernels::dflash_quantize_draft_head_nvfp4(lm_head_.codes, lm_head_.scales, d_voc, rows, codes,
++                                              scales, row_scales, stream);
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    draft_head_       = {};
++    nvfp4_draft_head_ = {codes, scales, row_scales, rows, kHidden};
++    draft_vocab_      = d_voc;
+ }
+ 
+ }  // namespace qwengine::model
+diff --git a/src/model/weights.h b/src/model/weights.h
+index 1a0ee25..62f3777 100644
+--- a/src/model/weights.h
++++ b/src/model/weights.h
+@@ -31,6 +31,13 @@ struct Fp8Weight {
+     std::int32_t n = 0, k = 0;
+ };
+ 
++struct Nvfp4DraftHead {
++    const std::uint8_t* codes  = nullptr;  // [n][k/2] E2M1 packed nibbles
++    const std::uint8_t* scales = nullptr;  // [n][k/16] E4M3 group-16 scales
++    const float* row_scales    = nullptr;  // [n] FP32 per-row global scale
++    std::int32_t n = 0, k = 0;
++};
++
+ struct Bf16Weight {
+     const __nv_bfloat16* data = nullptr;
+     std::int32_t n = 0, k = 0;
+@@ -152,7 +159,17 @@ public:
+     [[nodiscard]] bool has_mtp() const noexcept { return mtp_.experts.w13 != nullptr; }
+ 
+     void build_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream);
++    void build_nvfp4_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream);
+     [[nodiscard]] const Fp8Weight& draft_head() const noexcept { return draft_head_; }
++    [[nodiscard]] const Nvfp4DraftHead& nvfp4_draft_head() const noexcept {
++        return nvfp4_draft_head_;
++    }
++    [[nodiscard]] bool has_draft_head() const noexcept {
++        return draft_head_.codes != nullptr || nvfp4_draft_head_.codes != nullptr;
++    }
++    [[nodiscard]] std::int32_t draft_head_rows() const noexcept {
++        return nvfp4_draft_head_.codes ? nvfp4_draft_head_.n : draft_head_.n;
++    }
+     [[nodiscard]] const std::int32_t* draft_vocab() const noexcept { return draft_vocab_; }
+ 
+     [[nodiscard]] std::uint64_t dense_vram_bytes() const noexcept {
+@@ -179,6 +196,7 @@ private:
+     EmbeddingTable embedding_;
+     DeviceBuffer draft_;
+     Fp8Weight draft_head_;
++    Nvfp4DraftHead nvfp4_draft_head_;
+     const std::int32_t* draft_vocab_ = nullptr;
+     WeightsLoadStats stats_;
+ };

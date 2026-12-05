@@ -83,7 +83,7 @@ def sm120_hc_mix_fp8(
 def _qw_hc_mix_module(is_fp8: bool, pdl: bool = True):
     args = make_cpp_args(is_fp8, pdl)
     return load_jit(
-        "sm120_qw_hc_mix",
+        "sm120_qw_hc_mix_v5",
         *args,
         cuda_files=["gemm/sm120_qw_hc_mix.cuh"],
         cuda_wrappers=[("run", f"sglang::sm120_qw_hc_mix::Sm120QwHcMix<{args}>::run")],

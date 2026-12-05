@@ -1563,7 +1563,7 @@ index 5a88623..de6a906 100644
          if fused:
              ids, vals, _ = candidate_topk(
 diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
-index 120b9b5..ed50875 100644
+index 120b9b5..1fac7f3 100644
 --- a/python/sglang/srt/models/qwen4_exp.py
 +++ b/python/sglang/srt/models/qwen4_exp.py
 @@ -17,6 +17,8 @@ from torch import nn
@@ -1895,7 +1895,7 @@ index 120b9b5..ed50875 100644
 +                    dev = mod._hc_wd_fp8.device
 +                    for m in (1, 8, 16):
 +                        x_tmp = torch.empty((m, mod.hc_count * mod.hidden_size), dtype=torch.bfloat16, device=dev)
-+                        if use_cluster_hc and mod.hc_count == 4 and mod.hidden_size == 2048 and mod._hc_wd_fp8.shape[0] == 256:
++                        if use_cluster_hc and m <= 8 and mod.hc_count == 4 and mod.hidden_size == 2048 and mod._hc_wd_fp8.shape[0] == 256:
 +                            from sglang.kernels.ops.gemm.sm120_hc_mix import sm120_qw_hc_mix_fp8
 +
 +                            _ = sm120_qw_hc_mix_fp8(
@@ -1922,7 +1922,7 @@ index 120b9b5..ed50875 100644
 +                    from sglang.kernels.ops.gemm.sm120_hc_mix import sm120_qw_hc_mix_bf16
 +
 +                    dev = mod.input_mix_weight_down.weight.device
-+                    for m in (1, 8, 16):
++                    for m in (1, 8):
 +                        x_tmp = torch.empty((m, mod.hc_count * mod.hidden_size), dtype=torch.bfloat16, device=dev)
 +                        _ = sm120_qw_hc_mix_bf16(
 +                            x_tmp, mod.input_mix_weight_down.weight, mod.input_mix_weight_up.weight, mod.hc_count, mod.hidden_size

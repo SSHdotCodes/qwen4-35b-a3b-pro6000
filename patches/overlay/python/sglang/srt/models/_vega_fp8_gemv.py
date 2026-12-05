@@ -427,7 +427,7 @@ class VegaBlock128FP8Linear(nn.Module):
         elif (
             m <= 16
             and _USE_SM120_PTX_W8A16
-            and (n <= 9216)
+            and (n <= 12288)
             and (k % 128 == 0)
             and (n % 16 == 0)
         ):

@@ -36,6 +36,34 @@ def sm120_w8a16_gemv(
     """PDL-enabled SM120 PTX W8A16 FP8 GEMV for 1 <= M <= 16, K % 128 == 0, N % 16 == 0."""
     m, k = x.shape
     n = w_fp8.shape[0]
+    # Single-kernel intra-CTA K-split BF16-MMA (ZERO sk_reduce!) beats old split-K on every
+    # Qwen4 shape except [2048, 4096] (where cross-CTA split_k=2 fills all 188 SMs).
+    if (
+        0 < m <= 16
+        and (n % 16 == 0)
+        and (k % 256 == 0)
+        and not (n == 2048 and k == 4096)
+    ):
+        from sglang.kernels.ops.gemm.sm120_qw_fp8_ksplit import sm120_qw_fp8_ksplit
+
+        if (k == 512) or (9216 <= n <= 12288 and k == 2048):
+            kw = 4
+        elif k % 512 == 0:
+            kw = 8
+        else:
+            kw = 4
+        stages = 2 if m <= 8 else 1
+        return sm120_qw_fp8_ksplit(
+            x,
+            w_fp8,
+            scale,
+            block128=block128,
+            k_warps=kw,
+            stages=stages,
+            l2_policy=l2_policy,
+            out=out,
+        )
+
     m_tiles = 1 if m <= 8 else 2
 
     if n > 16384:

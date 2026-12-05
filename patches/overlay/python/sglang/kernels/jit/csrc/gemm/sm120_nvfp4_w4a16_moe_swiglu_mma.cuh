@@ -68,9 +68,24 @@ __device__ __forceinline__ uint32_t sf_index(uint32_t row, uint32_t group) {
   return (row / 128u) * (128u * G) + (row % 32u) * 16u + ((row % 128u) / 32u) * 4u + (group / 4u) * 512u + (group % 4u);
 }
 
+#if defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
+#define SGLANG_MOE_L2_HINTS 1
+#else
+#define SGLANG_MOE_L2_HINTS 0
+#endif
+
+__device__ __forceinline__ uint64_t moe_l2_evict_first() {
+  unsigned long long p = 0;
+#if SGLANG_MOE_L2_HINTS
+  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+#endif
+  return static_cast<uint64_t>(p);
+}
+
 template <uint32_t K>
 __device__ __forceinline__ void prefetch_fp4(
-    uint8_t* shared, const uint8_t* weights, uint32_t tile, uint32_t step, uint32_t lane) {
+    uint8_t* shared, const uint8_t* weights, uint32_t tile, uint32_t step, uint32_t lane, uint64_t pol) {
 #pragma unroll
   for (uint32_t j = 0; j < 4; ++j) {
     uint32_t row = (lane >> 3) + 4u * j;
@@ -79,7 +94,17 @@ __device__ __forceinline__ void prefetch_fp4(
     uint32_t source_col = step * 128u + col;
     uint32_t bytes = source_col < K / 2u ? 16u : 0u;
     const uint8_t* src = weights + static_cast<size_t>(tile + row) * (K / 2u) + (bytes ? source_col : 0u);
+#if SGLANG_MOE_L2_HINTS
+    if (bytes == 16u) {
+      asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
+                   :: "r"(dst), "l"(src), "l"(pol) : "memory");
+    } else {
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                   :: "r"(dst), "l"(src), "r"(bytes) : "memory");
+    }
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(bytes) : "memory");
+#endif
   }
   asm volatile("cp.async.commit_group;" ::: "memory");
 }
@@ -222,7 +247,7 @@ __device__ __forceinline__ void mma_step_256_preloaded_sf(
   }
 }
 
-template <uint32_t NHalf, uint32_t K, uint32_t TopK, bool UpFirst, bool PDL>
+template <uint32_t NHalf, uint32_t K, uint32_t TopK, bool UpFirst, bool PDL, bool LinearScales = false>
 __global__ __launch_bounds__(128) void fc1_w4a16_swiglu_grouped(
     const __nv_bfloat16* __restrict__ x,
     const uint8_t* __restrict__ w,
@@ -270,8 +295,9 @@ __global__ __launch_bounds__(128) void fc1_w4a16_swiglu_grouped(
   float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f;
   float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f;
 
-  prefetch_fp4<K>(ws[warp][0], weights, tile_up, 0u, lane);
-  prefetch_fp4<K>(ws[warp][1], weights, tile_gate, 0u, lane);
+  const uint64_t l2_pol = moe_l2_evict_first();
+  prefetch_fp4<K>(ws[warp][0], weights, tile_up, 0u, lane, l2_pol);
+  prefetch_fp4<K>(ws[warp][1], weights, tile_gate, 0u, lane, l2_pol);
 
   uint32_t r0 = lane >> 2;
   uint32_t r1 = r0 + 8u;
@@ -299,10 +325,17 @@ __global__ __launch_bounds__(128) void fc1_w4a16_swiglu_grouped(
     }
 
     uint32_t sf0_u[4], sf1_u[4];
+    if constexpr (LinearScales) {
+      uint4 v0 = *reinterpret_cast<const uint4*>(scales + static_cast<size_t>(tile_up + r0) * (K / 16u) + grp0);
+      uint4 v1 = *reinterpret_cast<const uint4*>(scales + static_cast<size_t>(tile_up + r1) * (K / 16u) + grp0);
+      sf0_u[0] = v0.x; sf0_u[1] = v0.y; sf0_u[2] = v0.z; sf0_u[3] = v0.w;
+      sf1_u[0] = v1.x; sf1_u[1] = v1.y; sf1_u[2] = v1.z; sf1_u[3] = v1.w;
+    } else {
 #pragma unroll
-    for (uint32_t q = 0u; q < 4u; ++q) {
-      sf0_u[q] = *reinterpret_cast<const uint32_t*>(scales + sf_index<K / 16u>(tile_up + r0, grp0 + q * 4u));
-      sf1_u[q] = *reinterpret_cast<const uint32_t*>(scales + sf_index<K / 16u>(tile_up + r1, grp0 + q * 4u));
+      for (uint32_t q = 0u; q < 4u; ++q) {
+        sf0_u[q] = *reinterpret_cast<const uint32_t*>(scales + sf_index<K / 16u>(tile_up + r0, grp0 + q * 4u));
+        sf1_u[q] = *reinterpret_cast<const uint32_t*>(scales + sf_index<K / 16u>(tile_up + r1, grp0 + q * 4u));
+      }
     }
 
     asm volatile("cp.async.wait_group 1;" ::: "memory");
@@ -311,14 +344,21 @@ __global__ __launch_bounds__(128) void fc1_w4a16_swiglu_grouped(
     mma_step_256_preloaded_sf(u0, u1, u2, u3, ws[warp][0], xf[xbuf][b_col], sf0_u, sf1_u, lane);
     __syncwarp();
     if (step + 1u < kSteps) {
-      prefetch_fp4<K>(ws[warp][0], weights, tile_up, step + 1u, lane);
+      prefetch_fp4<K>(ws[warp][0], weights, tile_up, step + 1u, lane, l2_pol);
     }
 
     uint32_t sf0_g[4], sf1_g[4];
+    if constexpr (LinearScales) {
+      uint4 v0 = *reinterpret_cast<const uint4*>(scales + static_cast<size_t>(tile_gate + r0) * (K / 16u) + grp0);
+      uint4 v1 = *reinterpret_cast<const uint4*>(scales + static_cast<size_t>(tile_gate + r1) * (K / 16u) + grp0);
+      sf0_g[0] = v0.x; sf0_g[1] = v0.y; sf0_g[2] = v0.z; sf0_g[3] = v0.w;
+      sf1_g[0] = v1.x; sf1_g[1] = v1.y; sf1_g[2] = v1.z; sf1_g[3] = v1.w;
+    } else {
 #pragma unroll
-    for (uint32_t q = 0u; q < 4u; ++q) {
-      sf0_g[q] = *reinterpret_cast<const uint32_t*>(scales + sf_index<K / 16u>(tile_gate + r0, grp0 + q * 4u));
-      sf1_g[q] = *reinterpret_cast<const uint32_t*>(scales + sf_index<K / 16u>(tile_gate + r1, grp0 + q * 4u));
+      for (uint32_t q = 0u; q < 4u; ++q) {
+        sf0_g[q] = *reinterpret_cast<const uint32_t*>(scales + sf_index<K / 16u>(tile_gate + r0, grp0 + q * 4u));
+        sf1_g[q] = *reinterpret_cast<const uint32_t*>(scales + sf_index<K / 16u>(tile_gate + r1, grp0 + q * 4u));
+      }
     }
 
     if (step + 1u < kSteps) {
@@ -331,7 +371,7 @@ __global__ __launch_bounds__(128) void fc1_w4a16_swiglu_grouped(
     mma_step_256_preloaded_sf(g0, g1, g2, g3, ws[warp][1], xf[xbuf][b_col], sf0_g, sf1_g, lane);
     __syncwarp();
     if (step + 1u < kSteps) {
-      prefetch_fp4<K>(ws[warp][1], weights, tile_gate, step + 1u, lane);
+      prefetch_fp4<K>(ws[warp][1], weights, tile_gate, step + 1u, lane, l2_pol);
     }
   }
 
@@ -362,7 +402,7 @@ __global__ __launch_bounds__(128) void fc1_w4a16_swiglu_grouped(
 
 // High-throughput fc2: BN=256 per CTA (4 warps x 4 N-tiles of 16 rows).
 // Reuses zf[8][K] 4x per CTA and pipelines all (4 * kSteps) = 8 weight chunks continuously!
-template <uint32_t N, uint32_t K, uint32_t TopK, bool PDL>
+template <uint32_t N, uint32_t K, uint32_t TopK, bool PDL, bool LinearScales = false>
 __global__ __launch_bounds__(128) void fc2_w4a16_grouped(
     const __half* __restrict__ z_f16,
     const uint8_t* __restrict__ w,
@@ -421,11 +461,12 @@ __global__ __launch_bounds__(128) void fc2_w4a16_grouped(
   uint32_t c1 = c0 + 1u;
 
   // Prefetch first 2 chunks across the continuous (n_tile, k_step) pipeline!
-  prefetch_fp4<K>(ws[warp][0], weights, warp_tile_base, 0u, lane);
+  const uint64_t l2_pol = moe_l2_evict_first();
+  prefetch_fp4<K>(ws[warp][0], weights, warp_tile_base, 0u, lane, l2_pol);
   if constexpr (kTotalChunks > 1u) {
     uint32_t nt1 = 1u / kSteps;
     uint32_t ks1 = 1u % kSteps;
-    prefetch_fp4<K>(ws[warp][1], weights, warp_tile_base + nt1 * 16u, ks1, lane);
+    prefetch_fp4<K>(ws[warp][1], weights, warp_tile_base + nt1 * 16u, ks1, lane, l2_pol);
   }
 
   float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
@@ -446,10 +487,17 @@ __global__ __launch_bounds__(128) void fc2_w4a16_grouped(
     }
 
     uint32_t sf0[4], sf1[4];
+    if constexpr (LinearScales) {
+      uint4 v0 = *reinterpret_cast<const uint4*>(scales + static_cast<size_t>(tile + r0) * (K / 16u) + grp0);
+      uint4 v1 = *reinterpret_cast<const uint4*>(scales + static_cast<size_t>(tile + r1) * (K / 16u) + grp0);
+      sf0[0] = v0.x; sf0[1] = v0.y; sf0[2] = v0.z; sf0[3] = v0.w;
+      sf1[0] = v1.x; sf1[1] = v1.y; sf1[2] = v1.z; sf1[3] = v1.w;
+    } else {
 #pragma unroll
-    for (uint32_t q = 0u; q < 4u; ++q) {
-      sf0[q] = *reinterpret_cast<const uint32_t*>(scales + sf_index<K / 16u>(tile + r0, grp0 + q * 4u));
-      sf1[q] = *reinterpret_cast<const uint32_t*>(scales + sf_index<K / 16u>(tile + r1, grp0 + q * 4u));
+      for (uint32_t q = 0u; q < 4u; ++q) {
+        sf0[q] = *reinterpret_cast<const uint32_t*>(scales + sf_index<K / 16u>(tile + r0, grp0 + q * 4u));
+        sf1[q] = *reinterpret_cast<const uint32_t*>(scales + sf_index<K / 16u>(tile + r1, grp0 + q * 4u));
+      }
     }
 
     if (chunk + 1u < kTotalChunks) {
@@ -466,7 +514,7 @@ __global__ __launch_bounds__(128) void fc2_w4a16_grouped(
       uint32_t next_c = chunk + 2u;
       uint32_t n_nt = next_c / kSteps;
       uint32_t n_ks = next_c % kSteps;
-      prefetch_fp4<K>(ws[warp][chunk & 1u], weights, warp_tile_base + n_nt * 16u, n_ks, lane);
+      prefetch_fp4<K>(ws[warp][chunk & 1u], weights, warp_tile_base + n_nt * 16u, n_ks, lane, l2_pol);
     }
 
     if (ks + 1u == kSteps) {
@@ -507,7 +555,15 @@ __global__ __launch_bounds__(256) void reduce_topk(
   out[static_cast<size_t>(tok) * N + col] = __float2bfloat16(sum);
 }
 
-template <uint32_t NHalf, uint32_t K1, uint32_t N2, uint32_t K2, uint32_t TopK, bool UpFirst, bool PDL>
+template <
+    uint32_t NHalf,
+    uint32_t K1,
+    uint32_t N2,
+    uint32_t K2,
+    uint32_t TopK,
+    bool UpFirst,
+    bool PDL,
+    bool LinearScales = false>
 struct Sm120Nvfp4W4A16MoeSwigluMma {
   static void run(
       const tvm::ffi::TensorView x,
@@ -551,7 +607,7 @@ struct Sm120Nvfp4W4A16MoeSwigluMma {
         num_tiles_ptr);
 
     LaunchKernel(dim3(NHalf / 64u, max_tiles), 128, stream).enable_pdl(PDL)(
-        fc1_w4a16_swiglu_grouped<NHalf, K1, TopK, UpFirst, PDL>,
+        fc1_w4a16_swiglu_grouped<NHalf, K1, TopK, UpFirst, PDL, LinearScales>,
         static_cast<const __nv_bfloat16*>(x.data_ptr()),
         static_cast<const uint8_t*>(w1.data_ptr()),
         static_cast<const uint8_t*>(s1.data_ptr()),
@@ -563,7 +619,7 @@ struct Sm120Nvfp4W4A16MoeSwigluMma {
         static_cast<__half*>(z_f16.data_ptr()));
 
     LaunchKernel(dim3(N2 / 256u, max_tiles), 128, stream).enable_pdl(PDL)(
-        fc2_w4a16_grouped<N2, K2, TopK, PDL>,
+        fc2_w4a16_grouped<N2, K2, TopK, PDL, LinearScales>,
         static_cast<const __half*>(z_f16.data_ptr()),
         static_cast<const uint8_t*>(w2.data_ptr()),
         static_cast<const uint8_t*>(s2.data_ptr()),

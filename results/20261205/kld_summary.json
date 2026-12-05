@@ -1,0 +1,18 @@
+{
+  "benchmark": "eval_kld_sglang.py (4-domain, 1528 scored tokens)",
+  "reference": "Official Qwen/Qwen4-35B-A3B-FP8 (untouched baseline)",
+  "official_fp8_wave3": {
+    "mean_kld": 0.0,
+    "top1_agree": "1528/1528 (100.00%)",
+    "ppl_ref": 2.6308,
+    "ppl_cand": 2.6308,
+    "per_domain_kld": {"code": 0.0, "math": 0.0, "agentic": 0.0, "prose": 0.0}
+  },
+  "w4a8_wave3": {
+    "mean_kld": 0.048845,
+    "top1_agree": "1428/1528 (93.46%)",
+    "ppl_ref": 2.6308,
+    "ppl_cand": 2.6663,
+    "per_domain_kld": {"code": 0.01408, "math": 0.036881, "agentic": 0.079416, "prose": 0.127621}
+  }
+}

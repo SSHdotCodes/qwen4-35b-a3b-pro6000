@@ -50,6 +50,27 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+#if defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
+#define SGLANG_W8A16_L2_HINTS 1
+#else
+#define SGLANG_W8A16_L2_HINTS 0
+#endif
+
+template <int L2Policy>
+__device__ __forceinline__ uint64_t get_l2_policy() {
+  unsigned long long p = 0;
+#if SGLANG_W8A16_L2_HINTS
+  if constexpr (L2Policy == 1) {
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+  } else if constexpr (L2Policy == 2) {
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
+  }
+#endif
+  return static_cast<uint64_t>(p);
+}
+
+template <int L2Policy>
 __device__ __forceinline__ void prefetch_w_16x128(
     uint8_t* shared_dst,
     const uint8_t* w_base,
@@ -57,7 +78,8 @@ __device__ __forceinline__ void prefetch_w_16x128(
     uint32_t k_base,
     uint32_t N,
     uint32_t K,
-    uint32_t lane) {
+    uint32_t lane,
+    uint64_t pol) {
 #pragma unroll
   for (uint32_t j = 0; j < 4; ++j) {
     uint32_t row = (lane >> 3) + 4u * j;
@@ -66,7 +88,18 @@ __device__ __forceinline__ void prefetch_w_16x128(
     uint32_t g_row = row0 + row;
     uint32_t bytes = (g_row < N && (k_base + col) < K) ? 16u : 0u;
     const uint8_t* src = w_base + static_cast<size_t>(bytes ? g_row : 0u) * K + (bytes ? (k_base + col) : 0u);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(bytes) : "memory");
+    if constexpr (SGLANG_W8A16_L2_HINTS && L2Policy != 0) {
+      if (bytes == 16u) {
+        asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
+                     :: "r"(dst), "l"(src), "l"(pol) : "memory");
+      } else {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                     :: "r"(dst), "l"(src), "r"(bytes) : "memory");
+      }
+    } else {
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                   :: "r"(dst), "l"(src), "r"(bytes) : "memory");
+    }
   }
   asm volatile("cp.async.commit_group;" ::: "memory");
 }
@@ -92,7 +125,7 @@ __device__ __forceinline__ void load_x_block_warp(
   }
 }
 
-template <bool Block128, uint32_t NWarps, uint32_t KWarps, uint32_t MTiles, uint32_t SplitK>
+template <bool Block128, uint32_t NWarps, uint32_t KWarps, uint32_t MTiles, uint32_t SplitK, int L2Policy = 0>
 __global__ __launch_bounds__(NWarps * KWarps * 32) void sm120_w8a16_gemv_kernel(
     const __nv_bfloat16* __restrict__ X,
     const uint8_t* __restrict__ W,
@@ -151,11 +184,13 @@ __global__ __launch_bounds__(NWarps * KWarps * 32) void sm120_w8a16_gemv_kernel(
   uint32_t first_kb = kb_start + kwarp;
   uint32_t total_steps = (first_kb < kb_end) ? ((kb_end - first_kb + KWarps - 1u) / KWarps) : 0u;
 
+  const uint64_t l2_pol = get_l2_policy<L2Policy>();
+
   if (total_steps > 0u) {
-    prefetch_w_16x128(ws[warp][0], W, n_base, first_kb << 7, N, K, lane);
+    prefetch_w_16x128<L2Policy>(ws[warp][0], W, n_base, first_kb << 7, N, K, lane, l2_pol);
   }
   if (total_steps > 1u) {
-    prefetch_w_16x128(ws[warp][1], W, n_base, (first_kb + KWarps) << 7, N, K, lane);
+    prefetch_w_16x128<L2Policy>(ws[warp][1], W, n_base, (first_kb + KWarps) << 7, N, K, lane, l2_pol);
   }
 
   uint32_t n_blk_offset = Block128 ? ((n_base >> 7) * num_kb) : 0u;
@@ -251,7 +286,7 @@ __global__ __launch_bounds__(NWarps * KWarps * 32) void sm120_w8a16_gemv_kernel(
     }
 
     if (step + 2u < total_steps) {
-      prefetch_w_16x128(ws[warp][buf], W, n_base, (kb + 2u * KWarps) << 7, N, K, lane);
+      prefetch_w_16x128<L2Policy>(ws[warp][buf], W, n_base, (kb + 2u * KWarps) << 7, N, K, lane, l2_pol);
     }
   }
 
@@ -354,7 +389,7 @@ __global__ __launch_bounds__(256) void sm120_w8a16_sk_reduce_kernel(
   Y[idx] = __float2bfloat16(sum);
 }
 
-template <bool Block128, uint32_t NWarps, uint32_t KWarps, uint32_t MTiles, uint32_t SplitK>
+template <bool Block128, uint32_t NWarps, uint32_t KWarps, uint32_t MTiles, uint32_t SplitK, int L2Policy = 0>
 struct Sm120W8A16Gemv {
   static void run(
       const tvm::ffi::TensorView x,
@@ -376,7 +411,7 @@ struct Sm120W8A16Gemv {
     const dim3 block(NWarps * KWarps * 32u, 1, 1);
 
     LaunchKernel(grid, block, stream).enable_pdl(SplitK > 1)(
-        sm120_w8a16_gemv_kernel<Block128, NWarps, KWarps, MTiles, SplitK>,
+        sm120_w8a16_gemv_kernel<Block128, NWarps, KWarps, MTiles, SplitK, L2Policy>,
         static_cast<const __nv_bfloat16*>(x.data_ptr()),
         static_cast<const uint8_t*>(w.data_ptr()),
         static_cast<const float*>(s.data_ptr()),

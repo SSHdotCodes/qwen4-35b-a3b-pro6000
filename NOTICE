@@ -1,8 +1,13 @@
 qwen4-35b-a3b-pro6000
 Copyright 2026 SSHdotCodes
 
-This repository builds on and patches:
+This repository builds on, patches, and incorporates Apache-2.0 kernel techniques from:
 - SGLang (https://github.com/sgl-project/sglang, Apache-2.0), pinned to branch qwen4 commit b69214f35e86050e9e7663fefb0836c2b630b323.
+- qwengine (https://github.com/satellitedown/qwengine, Apache-2.0, inspired by ingine):
+  Blackwell SM120 kernel designs adapted for SGLang multi-stream serving, including 2-kernel
+  BF16 NVFP4 MoE decode with linear scales and L2::evict_first streaming hints, L2::evict_last
+  L2-resident DFlash2 draft head with fused per-sequence rare-token supplement scoring, and
+  4-CTA Cluster-DSMEM fused Hyper-Connection mix.
 - Qwen/Qwen4-35B-A3B-FP8 (Alibaba Qwen Team).
 - ProCreations/Qwen4-35B-A3B-NVFP4-W4A8 (W4A8_NVFP4_FP8 ModelOpt checkpoint).
 - RadixArk/Qwen4-35B-A3B-Dflash2 (DFlash2 block-diffusion speculative drafter).

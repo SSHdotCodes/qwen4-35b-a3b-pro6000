@@ -50,8 +50,8 @@ def quantize_nvfp4_linear(
 
 
 @cache_once
-def _w4a16_module(n_warps: int, k_warps: int, m_tiles: int, split_k: int):
-    args = make_cpp_args(n_warps, k_warps, m_tiles, split_k)
+def _w4a16_module(n_warps: int, k_warps: int, m_tiles: int, split_k: int, l2_policy: int = 0):
+    args = make_cpp_args(n_warps, k_warps, m_tiles, split_k, l2_policy)
     return load_jit(
         "sm120_w4a16_gemv",
         *args,
@@ -71,6 +71,7 @@ def sm120_w4a16_gemv(
     n_warps: int | None = None,
     k_warps: int | None = None,
     split_k: int | None = None,
+    l2_policy: int = 0,
 ) -> torch.Tensor:
     """SM120 PTX NVFP4 W4A16 GEMV for 1 <= M <= 16, K % 256 == 0, N % 16 == 0."""
     lead = x.shape[:-1]
@@ -97,7 +98,7 @@ def sm120_w4a16_gemv(
             # draft qkv/o (2560/2048 x 2048, 4.48 us)
             n_warps, k_warps, split_k = 1, 4, 1
 
-    mod = _w4a16_module(n_warps, k_warps, m_tiles, split_k)
+    mod = _w4a16_module(n_warps, k_warps, m_tiles, split_k, l2_policy)
     if out is None:
         out_2d = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
     else:

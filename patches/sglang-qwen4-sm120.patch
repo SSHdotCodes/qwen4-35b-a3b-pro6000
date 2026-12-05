@@ -616,7 +616,7 @@ index e82b94e..797dc63 100644
              k=k_cache,
              v=v_cache,
 diff --git a/python/sglang/srt/layers/hyperconnection.py b/python/sglang/srt/layers/hyperconnection.py
-index 096f1fe..8359b0f 100644
+index 096f1fe..d934658 100644
 --- a/python/sglang/srt/layers/hyperconnection.py
 +++ b/python/sglang/srt/layers/hyperconnection.py
 @@ -6,7 +6,13 @@ import torch
@@ -634,7 +634,7 @@ index 096f1fe..8359b0f 100644
  from sglang.srt.layers.hc_mix_flydsl import (
      flydsl_hc_mix_supported,
      flydsl_hc_mix_weights_supported,
-@@ -301,6 +307,23 @@ class GatedResidual(nn.Module):
+@@ -301,12 +307,84 @@ class GatedResidual(nn.Module):
              mixed_input = hc_mix(hyper_input_normed, *self._mix_flydsl_weights).to(
                  self.params_dtype
              )
@@ -646,22 +646,69 @@ index 096f1fe..8359b0f 100644
 +            and hyper_input_normed.dim() == 2
 +            and hyper_input_normed.is_contiguous()
 +        ):
-+            mixed_input = fused_hc_mix_fp8(
-+                hyper_input_normed,
-+                self._hc_wd_fp8,
-+                self._hc_sd_fp8,
-+                self._hc_wu_fp8,
-+                self._hc_su_fp8,
-+                self.hc_count,
-+                self.hidden_size,
-+            ).to(self.params_dtype)
++            import os as _os
++
++            if (
++                _os.environ.get("SGLANG_QWEN4_SM120_CLUSTER_HC_MIX", "1") == "1"
++                and hyper_input_normed.shape[0] <= 2
++                and self.hc_count == 4
++                and self.hidden_size == 2048
++                and self._hc_wd_fp8.shape[0] == 256
++            ):
++                from sglang.kernels.ops.gemm.sm120_hc_mix import sm120_qw_hc_mix_fp8
++
++                mixed_input = sm120_qw_hc_mix_fp8(
++                    hyper_input_normed,
++                    self._hc_wd_fp8,
++                    self._hc_sd_fp8,
++                    self._hc_wu_fp8,
++                    self._hc_su_fp8,
++                    self.hc_count,
++                    self.hidden_size,
++                ).to(self.params_dtype)
++            else:
++                mixed_input = fused_hc_mix_fp8(
++                    hyper_input_normed,
++                    self._hc_wd_fp8,
++                    self._hc_sd_fp8,
++                    self._hc_wu_fp8,
++                    self._hc_su_fp8,
++                    self.hc_count,
++                    self.hidden_size,
++                ).to(self.params_dtype)
          elif fused_hc_mix_supported(
              hyper_input_normed,
              self.input_mix_weight_down.weight,
-@@ -313,6 +336,20 @@ class GatedResidual(nn.Module):
-                 self.hc_count,
-                 self.hidden_size,
-             ).to(self.params_dtype)
+             self.input_mix_weight_up.weight,
+         ):
+-            mixed_input = fused_hc_mix(
++            import os as _os
++
++            if (
++                _os.environ.get("SGLANG_QWEN4_SM120_CLUSTER_HC_MIX", "1") == "1"
++                and self.hc_count == 4
++                and self.hidden_size == 2048
++                and self.input_mix_weight_down.weight.shape[0] == 256
++                and hyper_input_normed.dtype == torch.bfloat16
++                and hyper_input_normed.shape[0] <= 2
++            ):
++                from sglang.kernels.ops.gemm.sm120_hc_mix import sm120_qw_hc_mix_bf16
++
++                mixed_input = sm120_qw_hc_mix_bf16(
++                    hyper_input_normed,
++                    self.input_mix_weight_down.weight,
++                    self.input_mix_weight_up.weight,
++                    self.hc_count,
++                    self.hidden_size,
++                ).to(self.params_dtype)
++            else:
++                mixed_input = fused_hc_mix(
++                    hyper_input_normed,
++                    self.input_mix_weight_down.weight,
++                    self.input_mix_weight_up.weight,
++                    self.hc_count,
++                    self.hidden_size,
++                ).to(self.params_dtype)
 +        elif fused_hc_mix_prefill_supported(
 +            hyper_input_normed,
 +            self.input_mix_weight_down.weight,
@@ -670,16 +717,10 @@ index 096f1fe..8359b0f 100644
 +            self.hidden_size,
 +        ):
 +            mixed_input = fused_hc_mix_prefill(
-+                hyper_input_normed,
-+                self.input_mix_weight_down.weight,
-+                self.input_mix_weight_up.weight,
-+                self.hc_count,
-+                self.hidden_size,
-+            ).to(self.params_dtype)
-         else:
-             mixed_input = self._mix_compute(
                  hyper_input_normed,
-@@ -350,7 +387,7 @@ class GatedResidual(nn.Module):
+                 self.input_mix_weight_down.weight,
+                 self.input_mix_weight_up.weight,
+@@ -350,7 +428,7 @@ class GatedResidual(nn.Module):
          The BF16 combine result is retained before calculating the next norm.
          Callers must only pass the norm when no PLE or other update intervenes.
          """
@@ -688,7 +729,7 @@ index 096f1fe..8359b0f 100644
          if (
              partials is not None
              and next_norm is not None
-@@ -372,6 +409,32 @@ class GatedResidual(nn.Module):
+@@ -372,6 +450,32 @@ class GatedResidual(nn.Module):
                  next_norm.weight,
                  next_norm.variance_epsilon,
              )
@@ -721,7 +762,7 @@ index 096f1fe..8359b0f 100644
          return self.combine(block_output, residuals), None
  
      def combine(
-@@ -414,6 +477,24 @@ class GatedResidual(nn.Module):
+@@ -414,6 +518,24 @@ class GatedResidual(nn.Module):
              and hyper_input_normed.dtype == block_output.dtype
              and self.block_inject_weight.weight.dtype == block_output.dtype
          ):
@@ -875,8 +916,65 @@ index 65d61cc..3faa3c3 100644
          elif gemm1_limit is not None:
              intermediate_cache2 = _swiglu_silu_clamp_mul(
                  intermediate_cache1.view(-1, N), gemm1_limit
+diff --git a/python/sglang/srt/layers/quantization/fp8.py b/python/sglang/srt/layers/quantization/fp8.py
+index 64643b2..6e0af8d 100644
+--- a/python/sglang/srt/layers/quantization/fp8.py
++++ b/python/sglang/srt/layers/quantization/fp8.py
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ 
+ import logging
+ import math
++import os
+ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+ 
+ import torch
+@@ -1515,6 +1516,44 @@ class Fp8LinearMethod(LinearMethodBase):
+                     **extra_kwargs,
+                 )
+ 
++            if (
++                _is_cuda
++                and os.environ.get("SGLANG_QWEN4_SM120_W8A16_GEMV", "0") == "1"
++                and x.is_cuda
++                and x.dtype == torch.bfloat16
++                and self.weight_block_size == [128, 128]
++                and layer.weight.dtype == torch.float8_e4m3fn
++                and layer.weight_scale_inv.dtype == torch.float32
++                and layer.weight.is_contiguous()
++                and layer.weight_scale_inv.is_contiguous()
++                and torch.cuda.get_device_capability(x.device)[0] == 12
++            ):
++                m_tok = x.numel() // x.shape[-1]
++                n_out, k_in = layer.weight.shape
++                if (
++                    0 < m_tok <= 16
++                    and n_out <= 9216
++                    and (k_in % 128 == 0)
++                    and (n_out % 128 == 0)
++                ):
++                    from sglang.kernels.ops.gemm.sm120_w8a16_gemv import (
++                        sm120_w8a16_gemv,
++                    )
++
++                    x2 = x.reshape(m_tok, k_in)
++                    if x2.stride(-1) != 1:
++                        x2 = x2.contiguous()
++                    out = sm120_w8a16_gemv(
++                        x2,
++                        layer.weight,
++                        layer.weight_scale_inv,
++                        block128=True,
++                        l2_policy=1 if n_out >= 4096 else 0,
++                    ).view(*x.shape[:-1], n_out)
++                    if bias is not None:
++                        out = out + bias
++                    return out
++
+             return self.w8a8_block_fp8_linear(
+                 input=x,
+                 weight=layer.weight,
 diff --git a/python/sglang/srt/layers/quantization/modelopt_quant.py b/python/sglang/srt/layers/quantization/modelopt_quant.py
-index 8f44846..3f39ab7 100755
+index 8f44846..dd50a89 100755
 --- a/python/sglang/srt/layers/quantization/modelopt_quant.py
 +++ b/python/sglang/srt/layers/quantization/modelopt_quant.py
 @@ -898,6 +898,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
@@ -983,7 +1081,55 @@ index 8f44846..3f39ab7 100755
              and not trtllm_pads_hidden
              and (
                  use_nvfp4_dispatch or should_use_flashinfer_cutlass_moe_fp4_allgather()
-@@ -3362,6 +3382,37 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
+@@ -3026,6 +3046,24 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
+                     layer, "w13_weight_scale", w13_weight_scale.contiguous()
+                 )
+ 
++            # SM120 native W4A8/W4A16 path consumes linear row-major E4M3 scales directly
++            # (zero swizzle overhead, zero extra VRAM, coalesced u16/uint4 loads).
++            from sglang.srt.utils import is_sm120
++
++            use_sm120_linear = (
++                is_w4a8
++                and moe_runner_backend.is_flashinfer_cutlass()
++                and layer.moe_runner_config.is_gated
++                and layer.moe_runner_config.activation == "silu"
++                and self.moe_runner_config.moe_ep_size == self.moe_runner_config.moe_tp_size == 1
++                and is_sm120()
++            )
++            if use_sm120_linear:
++                layer.w13_blockscale_swizzled = layer.w13_weight_scale.contiguous()
++                layer.w2_blockscale_swizzled = layer.w2_weight_scale.contiguous()
++                layer._sm120_linear_scales = True
++                return
++
+             # Process w13 weights
+             w13_blockscale_swizzled = swizzle_blockscale(layer.w13_weight_scale)
+             alias_or_bind_derived_param(
+@@ -3140,9 +3178,21 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
+         moe_runner_backend = get_moe_runner_backend()
+ 
+         if moe_runner_backend.is_auto():
++            import os as _os
++            from sglang.srt.utils import is_sm120
++
++            if (
++                getattr(self.quant_config, "is_w4a8", False)
++                and is_sm120()
++                and moe_runner_config.is_gated
++                and moe_runner_config.activation == "silu"
++                and moe_runner_config.moe_ep_size == moe_runner_config.moe_tp_size == 1
++                and _os.environ.get("SGLANG_QWEN4_SM120_NVFP4_MOE", "1") == "1"
++            ):
++                moe_runner_backend = MoeRunnerBackend.FLASHINFER_CUTLASS
+             # FlashInfer's TRT-LLM FP4 MoE kernels target SM10x only; SM12x
+             # (RTX PRO 6000, RTX 5090, GB10) fails at load, so it also gets Marlin.
+-            if is_cuda() and (
++            elif is_cuda() and (
+                 (8, 0) <= get_device_capability() < (10, 0)
+                 or get_device_capability()[0] == 12
+             ):
+@@ -3362,6 +3412,39 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
              return self.runner.run(dispatch_output, quant_info)
  
          if moe_runner_backend.is_flashinfer_cutlass():
@@ -1014,7 +1160,9 @@ index 8f44846..3f39ab7 100755
 +                        layer.g2_alphas,
 +                        topk_output.topk_ids,
 +                        topk_output.topk_weights,
-+                        up_first=True,
++                        up_first=self.use_flashinfer_trtllm_weight_layout,
++                        linear_scales=getattr(layer, "_sm120_linear_scales", False),
++                        w13_s2_up=getattr(layer, "g1_alphas_up", None),
 +                    )
 +                    return StandardCombineInput(hidden_states=out)
 +
@@ -1052,10 +1200,10 @@ index a6d1492..ef8ed44 100644
              # RowParallelLinear holds its bias on TP rank 0 only, and FlashInfer
              # syncs each tuning call across TP ranks.
 diff --git a/python/sglang/srt/models/dflash.py b/python/sglang/srt/models/dflash.py
-index 5a88623..6cb54f0 100644
+index 5a88623..de6a906 100644
 --- a/python/sglang/srt/models/dflash.py
 +++ b/python/sglang/srt/models/dflash.py
-@@ -1940,12 +1940,152 @@ class DFlash2DraftModel(DFlashDraftModel):
+@@ -1940,12 +1940,358 @@ class DFlash2DraftModel(DFlashDraftModel):
              logits.div_(softcap).tanh_().mul_(softcap)
          return logits
  
@@ -1105,6 +1253,12 @@ index 5a88623..6cb54f0 100644
 +                    mod = getattr(mlp, attr)
 +                    if hasattr(mod, "weight") and mod.weight.dtype == torch.bfloat16:
 +                        setattr(mlp, attr, _wrap_draft_layer(mod, returns_tuple=True))
++                for conv_attr in ("attention_conv", "mlp_conv"):
++                    conv_mod = getattr(layer, conv_attr, None)
++                    if conv_mod is not None:
++                        kp = getattr(conv_mod, "kernel_projection", None)
++                        if kp is not None and hasattr(kp, "weight") and kp.weight.dtype == torch.bfloat16:
++                            conv_mod.kernel_projection = _wrap_draft_layer(kp, returns_tuple=True)
 +            if (
 +                hasattr(self, "fc")
 +                and hasattr(self.fc, "weight")
@@ -1113,7 +1267,12 @@ index 5a88623..6cb54f0 100644
 +                self.fc = _wrap_draft_layer(self.fc, returns_tuple=bool(self.quantizable))
 +            torch.cuda.empty_cache()
 +
-+        # Private draft-only NVFP4 (M<=16) + FP8 (M>16) copy of target lm_head (target untouched!).
++        # Private draft-only L2-resident (32K/49K) + 512-token per-sequence supplement copy of
++        # target lm_head (target lm_head is 100% untouched -> 0.000000 KLD on target verification!).
++        draft_vocab = int(_os.environ.get("SGLANG_DFLASH_DRAFT_VOCAB", "65536"))
++        self._vega_head_vocab_ids = None
++        self._vega_supp_ids = None
++        self._vega_supp_count = None
 +        if (
 +            self.lm_head is not None
 +            and getattr(self.lm_head, "tp_size", 1) == 1
@@ -1121,29 +1280,69 @@ index 5a88623..6cb54f0 100644
 +        ):
 +            w = self.lm_head.weight.data
 +            num_org = int(self.lm_head.org_vocab_size)
++            # Qwen4 BPE IDs 0..(V-33) are ordered by merge frequency rank; append the 32 core
++            # control/special tokens (248044..248075: <|endoftext|>, <|im_end|>, </think>,
++            # <tool_call>, etc.). 32,768 NVFP4 = 36 MiB, 49,152 NVFP4 = 54 MiB, 32,768 FP8 = 64 MiB
++            # — all stay L2-resident inside Blackwell's 96 MiB L2 via L2::evict_last!
++            if draft_vocab > 0 and draft_vocab < num_org and (draft_vocab % 16 == 0):
++                special_base = 248044
++                special_count = 32 if (special_base + 32 <= num_org) else 0
++                bpe_count = draft_vocab - special_count
++                v_list = list(range(bpe_count)) + (
++                    list(range(special_base, special_base + special_count))
++                    if special_count
++                    else []
++                )
++                vocab_ids = torch.tensor(v_list, dtype=torch.long, device=device)
++                self._vega_head_vocab_ids = vocab_ids
++                self._vega_draft_bpe_limit = bpe_count
++                self._vega_special_base = special_base
++                self._vega_special_end = special_base + special_count
++                self._vega_num_org = num_org
++                self._vega_supp_ids = torch.zeros(512, dtype=torch.int32, device=device)
++                self._vega_supp_count = torch.zeros(1, dtype=torch.int32, device=device)
++                self._vega_supp_pinned = torch.zeros(513, dtype=torch.int32, pin_memory=True)
++                self._vega_supp_sig = None
++                w_src = w[vocab_ids].contiguous()
++                sc_src = (
++                    self.lm_head.weight_scale.data[vocab_ids].contiguous()
++                    if hasattr(self.lm_head, "weight_scale")
++                    else None
++                )
++                head_rows = draft_vocab
++            else:
++                w_src = w[:num_org]
++                sc_src = (
++                    self.lm_head.weight_scale.data[:num_org]
++                    if hasattr(self.lm_head, "weight_scale")
++                    else None
++                )
++                head_rows = num_org
++
 +            if w.dtype in (torch.bfloat16, torch.float16):
-+                self._vega_head_w, self._vega_head_sc = quantize_fp8_per_channel(w[:num_org])
-+                if nvfp4_head and (num_org % 16 == 0) and (w.shape[1] % 256 == 0):
++                self._vega_head_w, self._vega_head_sc = quantize_fp8_per_channel(w_src)
++                if nvfp4_head and (head_rows % 16 == 0) and (w.shape[1] % 256 == 0):
 +                    self._vega_head_w4, self._vega_head_s4, self._vega_head_s2 = quantize_nvfp4_linear(
-+                        w[:num_org]
++                        w_src
 +                    )
 +                    self._vega_head_mode = "nvfp4"
 +                else:
 +                    self._vega_head_mode = "fp8"
 +            elif (
-+                nvfp4_head
-+                and w.dtype == torch.float8_e4m3fn
-+                and hasattr(self.lm_head, "weight_scale")
-+                and (num_org % 16 == 0)
++                w.dtype == torch.float8_e4m3fn
++                and sc_src is not None
++                and (head_rows % 16 == 0)
 +                and (w.shape[1] % 256 == 0)
 +            ):
-+                sc = self.lm_head.weight_scale.data
-+                self._vega_head_w = w[:num_org]
-+                self._vega_head_sc = sc[:num_org]
-+                self._vega_head_w4, self._vega_head_s4, self._vega_head_s2 = quantize_nvfp4_linear(
-+                    w[:num_org], fp8_scale=sc[:num_org]
-+                )
-+                self._vega_head_mode = "nvfp4"
++                self._vega_head_w = w_src
++                self._vega_head_sc = sc_src
++                if nvfp4_head:
++                    self._vega_head_w4, self._vega_head_s4, self._vega_head_s2 = quantize_nvfp4_linear(
++                        w_src, fp8_scale=sc_src
++                    )
++                    self._vega_head_mode = "nvfp4"
++                else:
++                    self._vega_head_mode = "fp8"
 +
 +        # Warm up NVFP4 + FP8 kernels outside CUDA graph capture.
 +        with torch.no_grad():
@@ -1167,22 +1366,160 @@ index 5a88623..6cb54f0 100644
 +                            torch.empty((m, self.fc.in_features), dtype=torch.bfloat16, device=device)
 +                        )
 +            head_mode = getattr(self, "_vega_head_mode", None)
++            head_l2 = 2 if self._vega_head_vocab_ids is not None else 0
 +            if head_mode in ("fp8", "nvfp4"):
 +                for m in (7, 14, 21, 28, 56, 112):
 +                    xh = torch.empty((m, self.config.hidden_size), dtype=torch.bfloat16, device=device)
 +                    if head_mode == "nvfp4" and m <= 16:
 +                        _ = sm120_w4a16_gemv(
-+                            xh, self._vega_head_w4, self._vega_head_s4, self._vega_head_s2
++                            xh,
++                            self._vega_head_w4,
++                            self._vega_head_s4,
++                            self._vega_head_s2,
++                            l2_policy=head_l2,
 +                        )
 +                    else:
-+                        _ = vega_w8a16_forward(xh, self._vega_head_w, self._vega_head_sc)
++                        _ = vega_w8a16_forward(
++                            xh, self._vega_head_w, self._vega_head_sc, l2_policy=head_l2
++                        )
++            if self._vega_supp_ids is not None:
++                from sglang.kernels.ops.speculative.sm120_dflash_supp import (
++                    sm120_dflash_score_merge_supp_bf16,
++                    sm120_dflash_score_merge_supp_fp8,
++                )
++
++                xh = torch.empty((7, self.config.hidden_size), dtype=torch.bfloat16, device=device)
++                mv = torch.zeros((7, 16), dtype=torch.bfloat16, device=device)
++                mi = torch.zeros((7, 16), dtype=torch.int64, device=device)
++                if self.lm_head.weight.dtype == torch.float8_e4m3fn and hasattr(
++                    self.lm_head, "weight_scale"
++                ):
++                    _ = sm120_dflash_score_merge_supp_fp8(
++                        xh,
++                        self.lm_head.weight,
++                        self.lm_head.weight_scale,
++                        self._vega_supp_ids,
++                        self._vega_supp_count,
++                        mv,
++                        mi,
++                    )
++                elif self.lm_head.weight.dtype == torch.bfloat16:
++                    _ = sm120_dflash_score_merge_supp_bf16(
++                        xh,
++                        self.lm_head.weight,
++                        self._vega_supp_ids,
++                        self._vega_supp_count,
++                        mv,
++                        mi,
++                    )
 +        torch.cuda.empty_cache()
 +        logger.info(
-+            "Enabled lossless Vega DFlash2 draft quant (layers=%s/%s, head=%s, target untouched).",
++            "Enabled lossless Vega DFlash2 draft quant (layers=%s/%s, head=%s, vocab=%s, target untouched).",
 +            quant_layers,
 +            "nvfp4" if nvfp4_layers else "fp8",
 +            getattr(self, "_vega_head_mode", "bf16"),
++            int(self._vega_head_vocab_ids.numel()) if self._vega_head_vocab_ids is not None else "full",
 +        )
++
++    def update_vega_draft_supplement(self, reqs) -> None:
++        if self._vega_supp_ids is None or not reqs:
++            return
++        bpe_lim = self._vega_draft_bpe_limit
++        sp_lo = self._vega_special_base
++        sp_hi = self._vega_special_end
++        num_org = self._vega_num_org
++
++        def _update_req(req):
++            rare = getattr(req, "_vega_rare_ids", None)
++            if rare is None:
++                rare = []
++                seen = set()
++                for tid in getattr(req, "origin_input_ids", ()):
++                    if bpe_lim <= tid < num_org and not (sp_lo <= tid < sp_hi) and tid not in seen:
++                        seen.add(tid)
++                        rare.append(tid)
++                        if len(rare) >= 512:
++                            break
++                req._vega_rare_ids = rare
++                req._vega_rare_seen = seen
++                req._vega_rare_out_idx = 0
++                req._vega_rare_ver = len(rare)
++            out_ids = getattr(req, "output_ids", ())
++            prev_idx = req._vega_rare_out_idx
++            cur_len = len(out_ids)
++            if cur_len > prev_idx:
++                seen = req._vega_rare_seen
++                for tid in out_ids[prev_idx:cur_len]:
++                    if (
++                        len(rare) < 512
++                        and bpe_lim <= tid < num_org
++                        and not (sp_lo <= tid < sp_hi)
++                        and tid not in seen
++                    ):
++                        seen.add(tid)
++                        rare.append(tid)
++                        req._vega_rare_ver += 1
++                req._vega_rare_out_idx = cur_len
++            return rare
++
++        if len(reqs) == 1:
++            req0 = reqs[0]
++            rare_list = _update_req(req0)
++            sig = (id(req0), req0._vega_rare_ver)
++        else:
++            sig_parts = []
++            merged = []
++            mseen = set()
++            for req in reqs:
++                rlist = _update_req(req)
++                sig_parts.append((id(req), req._vega_rare_ver))
++                for tid in rlist:
++                    if tid not in mseen:
++                        mseen.add(tid)
++                        merged.append(tid)
++                        if len(merged) >= 512:
++                            break
++                if len(merged) >= 512:
++                    break
++            rare_list = merged
++            sig = tuple(sig_parts)
++
++        if sig == self._vega_supp_sig:
++            return
++        self._vega_supp_sig = sig
++        n = len(rare_list)
++        if n > 0:
++            self._vega_supp_pinned[:n] = torch.tensor(rare_list, dtype=torch.int32)
++        self._vega_supp_pinned[512] = n
++        if n > 0:
++            self._vega_supp_ids[:n].copy_(self._vega_supp_pinned[:n], non_blocking=True)
++        self._vega_supp_count.copy_(self._vega_supp_pinned[512:513], non_blocking=True)
++
++    def _merge_vega_draft_supplement(
++        self,
++        hidden: torch.Tensor,
++        vals: torch.Tensor,
++        ids_l: torch.Tensor,
++        top_k: int,
++    ) -> Tuple[torch.Tensor, torch.Tensor]:
++        supp_ids = getattr(self, "_vega_supp_ids", None)
++        if supp_ids is None or top_k != 16:
++            return ids_l, vals
++        from sglang.kernels.ops.speculative.sm120_dflash_supp import (
++            sm120_dflash_score_merge_supp_bf16,
++            sm120_dflash_score_merge_supp_fp8,
++        )
++
++        w = self.lm_head.weight
++        if w.dtype == torch.float8_e4m3fn and hasattr(self.lm_head, "weight_scale"):
++            return sm120_dflash_score_merge_supp_fp8(
++                hidden, w, self.lm_head.weight_scale, supp_ids, self._vega_supp_count, vals, ids_l
++            )
++        if w.dtype == torch.bfloat16:
++            return sm120_dflash_score_merge_supp_bf16(
++                hidden, w, supp_ids, self._vega_supp_count, vals, ids_l
++            )
++        return ids_l, vals
 +
      def compute_candidates(
          self, hidden: torch.Tensor
@@ -1191,25 +1528,42 @@ index 5a88623..6cb54f0 100644
          candidate_ids / unary_logits [N, K]."""
          assert self.lm_head is not None, "draft_model.lm_head unset before capture"
 +        head_mode = getattr(self, "_vega_head_mode", None)
++        vocab_ids = getattr(self, "_vega_head_vocab_ids", None)
++        head_l2 = 2 if vocab_ids is not None else 0
++        top_k = self.candidate_selector.top_k
 +        if head_mode == "nvfp4" and 0 < hidden.shape[0] <= 16:
 +            from sglang.kernels.ops.gemm.sm120_w4a16_gemv import sm120_w4a16_gemv
 +
 +            logits = sm120_w4a16_gemv(
-+                hidden, self._vega_head_w4, self._vega_head_s4, self._vega_head_s2
++                hidden,
++                self._vega_head_w4,
++                self._vega_head_s4,
++                self._vega_head_s2,
++                l2_policy=head_l2,
 +            )
-+            vals, ids = radix_topk(logits, self.candidate_selector.top_k)
-+            return ids.long(), self._transform_unary_logits(vals)
++            vals, ids = radix_topk(logits, top_k)
++            ids_l = ids.long()
++            if vocab_ids is not None:
++                ids_l = vocab_ids[ids_l]
++                ids_l, vals = self._merge_vega_draft_supplement(hidden, vals, ids_l, top_k)
++            return ids_l, self._transform_unary_logits(vals)
 +        if head_mode in ("fp8", "nvfp4"):
 +            from sglang.srt.models._vega_fp8_gemv import vega_w8a16_forward
 +
-+            logits = vega_w8a16_forward(hidden, self._vega_head_w, self._vega_head_sc)
-+            vals, ids = radix_topk(logits, self.candidate_selector.top_k)
-+            return ids.long(), self._transform_unary_logits(vals)
++            logits = vega_w8a16_forward(
++                hidden, self._vega_head_w, self._vega_head_sc, l2_policy=head_l2
++            )
++            vals, ids = radix_topk(logits, top_k)
++            ids_l = ids.long()
++            if vocab_ids is not None:
++                ids_l = vocab_ids[ids_l]
++                ids_l, vals = self._merge_vega_draft_supplement(hidden, vals, ids_l, top_k)
++            return ids_l, self._transform_unary_logits(vals)
          fused = self.merge_candidates_fused and _is_pow2_above_one(self.lm_head.tp_size)
          if fused:
              ids, vals, _ = candidate_topk(
 diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
-index 120b9b5..8822828 100644
+index 120b9b5..ed50875 100644
 --- a/python/sglang/srt/models/qwen4_exp.py
 +++ b/python/sglang/srt/models/qwen4_exp.py
 @@ -17,6 +17,8 @@ from torch import nn
@@ -1347,7 +1701,7 @@ index 120b9b5..8822828 100644
              self.last_aux_hidden_states = aux_hidden_states
              return hidden_states, hc_hidden_states
  
-@@ -3025,17 +3100,202 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -3025,17 +3100,251 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                  f"{skipped_visual_count} visual weights"
              )
  
@@ -1533,19 +1887,68 @@ index 120b9b5..8822828 100644
 +                            w_tmp,
 +                        )
 +            from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix_fp8
++            use_cluster_hc = _os.environ.get("SGLANG_QWEN4_SM120_CLUSTER_HC_MIX", "1") == "1"
++            warmed_hc_fp8 = False
++            warmed_hc_bf16 = False
 +            for mod in self.modules():
-+                if getattr(mod, "_hc_wd_fp8", None) is not None:
++                if not warmed_hc_fp8 and getattr(mod, "_hc_wd_fp8", None) is not None:
 +                    dev = mod._hc_wd_fp8.device
 +                    for m in (1, 8, 16):
-+                        _ = fused_hc_mix_fp8(
-+                            torch.empty((m, mod.hc_count * mod.hidden_size), dtype=torch.bfloat16, device=dev),
-+                            mod._hc_wd_fp8,
-+                            mod._hc_sd_fp8,
-+                            mod._hc_wu_fp8,
-+                            mod._hc_su_fp8,
-+                            mod.hc_count,
-+                            mod.hidden_size,
++                        x_tmp = torch.empty((m, mod.hc_count * mod.hidden_size), dtype=torch.bfloat16, device=dev)
++                        if use_cluster_hc and mod.hc_count == 4 and mod.hidden_size == 2048 and mod._hc_wd_fp8.shape[0] == 256:
++                            from sglang.kernels.ops.gemm.sm120_hc_mix import sm120_qw_hc_mix_fp8
++
++                            _ = sm120_qw_hc_mix_fp8(
++                                x_tmp, mod._hc_wd_fp8, mod._hc_sd_fp8, mod._hc_wu_fp8, mod._hc_su_fp8, mod.hc_count, mod.hidden_size
++                            )
++                        else:
++                            _ = fused_hc_mix_fp8(
++                                x_tmp, mod._hc_wd_fp8, mod._hc_sd_fp8, mod._hc_wu_fp8, mod._hc_su_fp8, mod.hc_count, mod.hidden_size
++                            )
++                    warmed_hc_fp8 = True
++                elif (
++                    not warmed_hc_bf16
++                    and use_cluster_hc
++                    and getattr(mod, "_hc_wd_fp8", None) is None
++                    and hasattr(mod, "input_mix_weight_down")
++                    and hasattr(mod, "input_mix_weight_up")
++                    and mod.input_mix_weight_down is not None
++                    and mod.input_mix_weight_up is not None
++                    and getattr(mod, "hc_count", 0) == 4
++                    and getattr(mod, "hidden_size", 0) == 2048
++                    and mod.input_mix_weight_down.weight.shape[0] == 256
++                    and mod.input_mix_weight_down.weight.dtype == torch.bfloat16
++                ):
++                    from sglang.kernels.ops.gemm.sm120_hc_mix import sm120_qw_hc_mix_bf16
++
++                    dev = mod.input_mix_weight_down.weight.device
++                    for m in (1, 8, 16):
++                        x_tmp = torch.empty((m, mod.hc_count * mod.hidden_size), dtype=torch.bfloat16, device=dev)
++                        _ = sm120_qw_hc_mix_bf16(
++                            x_tmp, mod.input_mix_weight_down.weight, mod.input_mix_weight_up.weight, mod.hc_count, mod.hidden_size
 +                        )
++                    warmed_hc_bf16 = True
++                if warmed_hc_fp8 and warmed_hc_bf16:
++                    break
++            # Pre-warm SM120 NVFP4 MoE decode + prefill modules if linear W4A8 MoE layers exist.
++            for mod in self.modules():
++                if getattr(mod, "_sm120_linear_scales", False):
++                    from sglang.kernels.ops.gemm.sm120_w4a8_moe import (
++                        _qw_nvfp4_decode_module,
++                        _w4a16_decode_module,
++                        _w4a8_prefill_module,
++                    )
++
++                    h_dim = int(mod.w2_weight.shape[1])
++                    i_dim = int(mod.w13_weight.shape[1] // 2)
++                    if h_dim % 512 == 0 and i_dim % 128 == 0:
++                        _ = _qw_nvfp4_decode_module(h_dim, i_dim, 8, up_first=False, pdl=True)
++                    if i_dim % 64 == 0 and h_dim % 256 == 0:
++                        _ = _w4a16_decode_module(
++                            i_dim, h_dim, h_dim, i_dim, 8, up_first=False, pdl=True, linear_scales=True
++                        )
++                    _ = _w4a8_prefill_module(False, 8, linear_scales=True)
++                    _ = _w4a8_prefill_module(True, 8, linear_scales=True)
 +                    break
  
      @classmethod
@@ -1676,7 +2079,7 @@ index 42af14c..eb0d65b 100644
          self._set_hc_logits_hidden_states(
              logits_output, hc_hidden_states, forward_batch
 diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
-index ffbd372..192f54c 100644
+index ffbd372..fef1dfa 100644
 --- a/python/sglang/srt/speculative/dflash_worker_v2.py
 +++ b/python/sglang/srt/speculative/dflash_worker_v2.py
 @@ -1261,6 +1261,28 @@ class DFlashWorkerV2(BaseSpecWorker):
@@ -1708,10 +2111,48 @@ index ffbd372..192f54c 100644
              if self._runtime is not None:
                  sampler = self._runtime.draft_sampler(lm_head)
                  if sampler is not None:
-@@ -3387,11 +3409,20 @@ class DFlashWorkerV2(BaseSpecWorker):
+@@ -1880,9 +1902,6 @@ class DFlashWorkerV2(BaseSpecWorker):
+         draft_hidden = draft_hidden.view(bs, int(self.block_size), -1)
+         num_pred = int(self.block_size) - 1
+ 
+-        candidate_ids, scores = _selector_lattice(
+-            draft_model, draft_hidden, anchor_token_ids
+-        )
+         device = draft_hidden.device
+         # Clamped like DSpark so greedy rows don't divide by zero.
+         temperatures = (
+@@ -1895,6 +1914,9 @@ class DFlashWorkerV2(BaseSpecWorker):
+             if not self._selector_sampling_enabled
+             else resolve_greedy_mask(bs=bs, sampling_info=sampling_info, device=device)
+         )
++        candidate_ids, scores = _selector_lattice(
++            draft_model, draft_hidden, anchor_token_ids
++        )
+         tokens, q_rows = self.selector.sample_path(
+             candidate_ids=candidate_ids,
+             scores=scores,
+@@ -3385,13 +3407,38 @@ class DFlashWorkerV2(BaseSpecWorker):
+             self._draft_feature = self._draft_confidence = None
+             # Consumed by the in-graph sample; must be staged before the replay.
              self._stage_draft_sampler(bs=bs, sampling_info=batch.sampling_info)
++        if (
++            getattr(self.draft_model, "_vega_supp_ids", None) is not None
++            and hasattr(self.draft_model, "update_vega_draft_supplement")
++        ):
++            self.draft_model.update_vega_draft_supplement(batch.reqs)
  
          self._join_aux()
++        _q4_tp = os.environ.get("SGLANG_QWEN4_TORCH_PROF", "0") == "1"
++        _q4_prof_ctx = None
++        if _q4_tp and bs == 1:
++            _cnt = getattr(self, "_q4_tp_cnt", 0) + 1
++            self._q4_tp_cnt = _cnt
++            if _cnt == 20:
++                self._q4_tp_prof = torch.profiler.profile(
++                    activities=[torch.profiler.ProfilerActivity.CUDA],
++                )
++                self._q4_tp_prof.__enter__()
++                self._q4_tp_steps = 0
 +        _q4p = os.environ.get("SGLANG_QWEN4_PROF", "0") == "1"
 +        if _q4p:
 +            _ev0 = torch.cuda.Event(enable_timing=True)
@@ -1729,7 +2170,7 @@ index ffbd372..192f54c 100644
          draft_logits_output = draft_out.logits_output
  
          if (
-@@ -3617,6 +3648,8 @@ class DFlashWorkerV2(BaseSpecWorker):
+@@ -3617,6 +3664,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                  forward_batch=verify_forward_batch,
                  is_verify=True,
              )
@@ -1738,7 +2179,7 @@ index ffbd372..192f54c 100644
              routed_experts_output = target_out.routed_experts_output
              indexer_topk_output = target_out.indexer_topk_output
              kv_weight_version_record = target_out.kv_weight_version_record
-@@ -3677,6 +3710,22 @@ class DFlashWorkerV2(BaseSpecWorker):
+@@ -3677,6 +3726,36 @@ class DFlashWorkerV2(BaseSpecWorker):
              logits_output=logits_output,
              accept=VerifyAccept(tokens=out_tokens, accept_lens=commit_lens),
          )
@@ -1758,6 +2199,20 @@ index ffbd372..192f54c 100644
 +                    bs, tot_ms, d_ms, v_ms, p_ms,
 +                )
 +                self._q4_prof_buf.clear()
++        if _q4_tp and getattr(self, "_q4_tp_prof", None) is not None and bs == 1:
++            self._q4_tp_steps += 1
++            if self._q4_tp_steps >= 10:
++                torch.cuda.synchronize()
++                self._q4_tp_prof.__exit__(None, None, None)
++                out_path = os.environ.get("SGLANG_QWEN4_TORCH_PROF_OUT", "/tmp/q4_cuda_prof.txt")
++                tbl = self._q4_tp_prof.key_averages().table(
++                    sort_by="self_cuda_time_total", row_limit=60
++                )
++                with open(out_path, "w") as f:
++                    f.write(f"=== 10 steps bs=1 (divide Self CUDA total by 10 for per-step us) ===\n")
++                    f.write(tbl + "\n")
++                logger.info("Wrote 10-step CUDA kernel profile to %s", out_path)
++                self._q4_tp_prof = None
          if self._acceptance_estimator is not None and SIMULATE_ACC_LEN <= 0:
              self._observe_acceptance(
                  correct_len=accept_len,

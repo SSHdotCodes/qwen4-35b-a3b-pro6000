@@ -9,6 +9,7 @@ import triton.language as tl
 from torch import nn
 
 _USE_SM120_PTX_W8A16 = os.environ.get("SGLANG_QWEN4_SM120_W8A16_GEMV", "1") == "1"
+_USE_SM120_PTX_W8A16_WIDE = os.environ.get("SGLANG_QWEN4_SM120_W8A16_WIDE", "1") == "1"
 
 
 @triton.jit
@@ -144,6 +145,7 @@ def vega_w8a16_forward(
     sc: torch.Tensor,
     *,
     use_w8a8_prefill: bool = False,
+    l2_policy: int = 0,
 ) -> torch.Tensor:
     lead = x.shape[:-1]
     x2 = x.reshape(-1, x.shape[-1])
@@ -155,10 +157,17 @@ def vega_w8a16_forward(
     n = w_fp8.shape[0]
     if m == 0:
         return torch.empty((*lead, n), dtype=torch.bfloat16, device=x.device)
-    if m <= 16 and _USE_SM120_PTX_W8A16 and n <= 8192 and (k % 128 == 0) and (n % 16 == 0):
+    if (
+        m <= 16
+        and _USE_SM120_PTX_W8A16
+        and (_USE_SM120_PTX_W8A16_WIDE or n <= 8192)
+        and (k % 128 == 0)
+        and (n % 16 == 0)
+    ):
         from sglang.kernels.ops.gemm.sm120_w8a16_gemv import sm120_w8a16_gemv
 
-        return sm120_w8a16_gemv(x2, w_fp8, sc, block128=False).view(*lead, n)
+        eff_l2 = l2_policy if l2_policy != 0 else (1 if n >= 65536 else 0)
+        return sm120_w8a16_gemv(x2, w_fp8, sc, block128=False, l2_policy=eff_l2).view(*lead, n)
     if m <= 64:
         mp = max(16, triton.next_power_of_2(m))
         y = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
@@ -272,6 +281,7 @@ class VegaFp8LmHeadQuantMethod:
             layer.weight,
             layer.weight_scale,
             use_w8a8_prefill=True,
+            l2_policy=1,
         )
         if bias is not None:
             out = out + bias
@@ -414,11 +424,18 @@ class VegaBlock128FP8Linear(nn.Module):
         n = self.out_features
         if m == 0:
             out = torch.empty((*lead, n), dtype=torch.bfloat16, device=x.device)
-        elif m <= 16 and _USE_SM120_PTX_W8A16 and n <= 8192 and (k % 128 == 0) and (n % 16 == 0):
+        elif (
+            m <= 16
+            and _USE_SM120_PTX_W8A16
+            and (n <= 9216)
+            and (k % 128 == 0)
+            and (n % 16 == 0)
+        ):
             from sglang.kernels.ops.gemm.sm120_w8a16_gemv import sm120_w8a16_gemv
 
+            eff_l2 = 1 if n >= 4096 else 0
             out = sm120_w8a16_gemv(
-                x2, self.weight_fp8, self.weight_scale, block128=True
+                x2, self.weight_fp8, self.weight_scale, block128=True, l2_policy=eff_l2
             ).view(*lead, n)
         elif m <= 64:
             mp = max(16, triton.next_power_of_2(m))

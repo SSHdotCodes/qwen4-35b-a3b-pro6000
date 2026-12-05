@@ -54,10 +54,33 @@ def _fused_silu_mul_fp8(
 
 
 @cache_once
-def _w4a16_decode_module(
-    n_half: int, k1: int, n2: int, k2: int, topk: int, up_first: bool = True, pdl: bool = True
+def _qw_nvfp4_decode_module(
+    h: int, inter: int, topk: int, up_first: bool = True, pdl: bool = True
 ):
-    args = make_cpp_args(n_half, k1, n2, k2, topk, up_first, pdl)
+    args = make_cpp_args(h, inter, topk, up_first, pdl)
+    return load_jit(
+        "sm120_qw_nvfp4_moe_decode",
+        *args,
+        cuda_files=["gemm/sm120_qw_nvfp4_moe_decode.cuh"],
+        cuda_wrappers=[
+            ("run", f"sglang::sm120_qw_nvfp4_moe_decode::Sm120QwNvfp4MoeDecode<{args}>::run")
+        ],
+        extra_cuda_cflags=["-O3"],
+    )
+
+
+@cache_once
+def _w4a16_decode_module(
+    n_half: int,
+    k1: int,
+    n2: int,
+    k2: int,
+    topk: int,
+    up_first: bool = True,
+    pdl: bool = True,
+    linear_scales: bool = False,
+):
+    args = make_cpp_args(n_half, k1, n2, k2, topk, up_first, pdl, linear_scales)
     return load_jit(
         "sm120_nvfp4_w4a16_moe_swiglu_mma",
         *args,
@@ -70,8 +93,8 @@ def _w4a16_decode_module(
 
 
 @cache_once
-def _w4a8_prefill_module(is_fc2: bool, topk: int):
-    args = make_cpp_args(is_fc2, topk)
+def _w4a8_prefill_module(is_fc2: bool, topk: int, linear_scales: bool = False):
+    args = make_cpp_args(is_fc2, topk, linear_scales)
     return load_jit(
         "sm120_w4a8_moe_prefill",
         *args,
@@ -95,9 +118,12 @@ def sm120_w4a8_moe_forward(
     topk_weights: torch.Tensor,
     *,
     up_first: bool = True,
+    linear_scales: bool = False,
+    w13_s2_up: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """SM120 native W4A8/W4A16 NVFP4 MoE forward:
+    - 1 <= M <= 8 (linear scales): 2-kernel qwengine-style BF16 NVFP4 decode + L2::evict_first + PDL
     - 1 <= M <= 64: Grouped-N8 PTX W4A16 SwiGLU MMA (lossless FP16 act, zero quant overhead)
     - M > 64:       Aligned-block-64 PTX W4A8 FP8 Tensor Core Grouped GEMM (m16n8k32.e4m3)
     """
@@ -118,7 +144,42 @@ def sm120_w4a8_moe_forward(
     if not x.is_contiguous():
         x = x.contiguous()
 
-    # Decode / small-batch path (1 <= M <= 64): lossless FP16 activations + bit-exact NVFP4 dequant.
+    # Fast 2-kernel decode path (default M <= 2, configurable via SGLANG_QWEN4_QW_MOE_MAX_M):
+    # native BF16 MMA, L2::evict_first, PDL W2 prefetch (1.85x faster at M=1; grouped MMA wins at M=4..8 on 188 SMs).
+    import os as _os
+
+    qw_max_m = int(_os.environ.get("SGLANG_QWEN4_QW_MOE_MAX_M", "8"))
+    if (
+        linear_scales
+        and m <= qw_max_m
+        and m <= 8
+        and topk == 8
+        and k1 == n2
+        and n_half == k2
+        and k1 % 512 == 0
+        and n_half % 128 == 0
+    ):
+        g1_gate = w13_s2.float().view(-1)
+        g1_up = w13_s2_up.float().view(-1) if w13_s2_up is not None else g1_gate
+        mod = _qw_nvfp4_decode_module(k1, n_half, topk, up_first=up_first, pdl=True)
+        act_buf = torch.empty((m * topk, n_half), dtype=torch.bfloat16, device=x.device)
+        mod.run(
+            x,
+            w13.view(torch.uint8),
+            s13.view(torch.uint8),
+            g1_gate,
+            g1_up,
+            w2.view(torch.uint8),
+            s2.view(torch.uint8),
+            w2_s2.float().view(-1),
+            topk_ids.to(torch.int32).contiguous(),
+            topk_weights.float().contiguous(),
+            act_buf,
+            out,
+        )
+        return out
+
+    # Small-batch path (9 <= M <= 64, or fallback): lossless FP16 activations + bit-exact NVFP4 dequant.
     if (
         m <= 64
         and m * topk <= 512
@@ -130,7 +191,9 @@ def sm120_w4a8_moe_forward(
     ):
         total_routes = m * topk
         max_tiles = min(total_routes, num_experts + total_routes // 8)
-        mod = _w4a16_decode_module(n_half, k1, n2, k2, topk, up_first=up_first, pdl=True)
+        mod = _w4a16_decode_module(
+            n_half, k1, n2, k2, topk, up_first=up_first, pdl=True, linear_scales=linear_scales
+        )
         z_f16 = torch.empty((total_routes, n_half), dtype=torch.float16, device=x.device)
         partial = torch.empty((total_routes, n2), dtype=torch.bfloat16, device=x.device)
         tile_meta = torch.empty(max_tiles * 10 + 1, dtype=torch.int32, device=x.device)
@@ -169,7 +232,7 @@ def sm120_w4a8_moe_forward(
     c1 = torch.empty((total_routes, 2 * n_half), dtype=torch.bfloat16, device=x.device)
     dummy_tw = topk_weights.float().view(-1).contiguous()
 
-    mod1 = _w4a8_prefill_module(False, topk)
+    mod1 = _w4a8_prefill_module(False, topk, linear_scales=linear_scales)
     mod1.run(
         x_fp8.view(torch.uint8),
         x_scale,
@@ -188,7 +251,7 @@ def sm120_w4a8_moe_forward(
     z_fp8, z_scale = _fused_silu_mul_fp8(c1, n_half, up_first)
 
     out_f32 = torch.zeros((m, n2), dtype=torch.float32, device=x.device)
-    mod2 = _w4a8_prefill_module(True, topk)
+    mod2 = _w4a8_prefill_module(True, topk, linear_scales=linear_scales)
     mod2.run(
         z_fp8.view(torch.uint8),
         z_scale,

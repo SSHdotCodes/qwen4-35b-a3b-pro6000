@@ -7,9 +7,14 @@ from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 
 @cache_once
 def _w8a16_module(
-    block128: bool, n_warps: int, k_warps: int, m_tiles: int, split_k: int
+    block128: bool,
+    n_warps: int,
+    k_warps: int,
+    m_tiles: int,
+    split_k: int,
+    l2_policy: int = 0,
 ):
-    args = make_cpp_args(block128, n_warps, k_warps, m_tiles, split_k)
+    args = make_cpp_args(block128, n_warps, k_warps, m_tiles, split_k, l2_policy)
     return load_jit(
         "sm120_w8a16_gemv_pdl",
         *args,
@@ -26,6 +31,7 @@ def sm120_w8a16_gemv(
     *,
     block128: bool = False,
     out: torch.Tensor | None = None,
+    l2_policy: int = 0,
 ) -> torch.Tensor:
     """PDL-enabled SM120 PTX W8A16 FP8 GEMV for 1 <= M <= 16, K % 128 == 0, N % 16 == 0."""
     m, k = x.shape
@@ -34,12 +40,16 @@ def sm120_w8a16_gemv(
 
     if n > 16384:
         n_warps, k_warps, split_k = 4, 1, 1
-    elif n <= 3072 and k >= 2048:
+    elif n >= 10240:
+        n_warps, k_warps, split_k = 1, 2, 1
+    elif n >= 9216:
+        n_warps, k_warps, split_k = 2, 1, 1
+    elif n <= 3072 and k >= 4096:
         n_warps, k_warps, split_k = 1, 4, 2
     else:
         n_warps, k_warps, split_k = 1, 4, 1
 
-    mod = _w8a16_module(block128, n_warps, k_warps, m_tiles, split_k)
+    mod = _w8a16_module(block128, n_warps, k_warps, m_tiles, split_k, l2_policy)
     if out is None:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
     if split_k > 1:

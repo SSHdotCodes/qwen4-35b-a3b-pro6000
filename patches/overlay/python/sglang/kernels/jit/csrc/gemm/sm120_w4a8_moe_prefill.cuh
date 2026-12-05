@@ -89,7 +89,7 @@ __device__ __forceinline__ uint32_t sf_index_dyn(uint32_t row, uint32_t group, u
   return (row / 128u) * (128u * G) + (row % 32u) * 16u + ((row % 128u) / 32u) * 4u + (group / 4u) * 512u + (group % 4u);
 }
 
-template <bool IsFc2, uint32_t TopK>
+template <bool IsFc2, uint32_t TopK, bool LinearScales = false>
 __global__ __launch_bounds__(256) void w4a8_moe_prefill_kernel(
     const uint8_t* __restrict__ A,        // [M_in, K] fp8_e4m3
     const float* __restrict__ A_scale,    // [M_in] fp32 per-token scale
@@ -179,7 +179,10 @@ __global__ __launch_bounds__(256) void w4a8_moe_prefill_kernel(
       uint32_t gn = n_base + tid;
       uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(S_smem[buf] + tid * S_STRIDE));
       uint32_t bytes = (gn < N) ? 4u : 0u;
-      const uint8_t* src = S_exp + (bytes ? sf_index_dyn(gn, k0 >> 4, G) : 0u);
+      const uint8_t* src =
+          S_exp + (bytes ? (LinearScales ? (static_cast<size_t>(gn) * G + (k0 >> 4))
+                                         : static_cast<size_t>(sf_index_dyn(gn, k0 >> 4, G)))
+                         : 0u);
       asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(dst), "l"(src), "r"(bytes) : "memory");
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
@@ -326,7 +329,7 @@ __global__ __launch_bounds__(256) void cast_f32_to_bf16_kernel(
   reinterpret_cast<__nv_bfloat162*>(dst)[idx] = __floats2bfloat162_rn(v.x, v.y);
 }
 
-template <bool IsFc2, uint32_t TopK>
+template <bool IsFc2, uint32_t TopK, bool LinearScales = false>
 struct Sm120W4A8MoePrefill {
   static void run(
       const tvm::ffi::TensorView a,
@@ -354,7 +357,7 @@ struct Sm120W4A8MoePrefill {
     const dim3 block(256u, 1, 1);
 
     LaunchKernel(grid, block, stream)(
-        w4a8_moe_prefill_kernel<IsFc2, TopK>,
+        w4a8_moe_prefill_kernel<IsFc2, TopK, LinearScales>,
         static_cast<const uint8_t*>(a.data_ptr()),
         static_cast<const float*>(a_scale.data_ptr()),
         static_cast<const uint8_t*>(w.data_ptr()),

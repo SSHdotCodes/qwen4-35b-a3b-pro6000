@@ -1,0 +1,39 @@
+{
+  "vision": {
+    "2048x2048": {
+      "ok": true,
+      "latency_s": 0.66,
+      "prompt_tokens": 4134,
+      "snippet": "Here is a concise list of the colors and shapes visible in the image:\n\n*   **Red Square**\n*   **Green Circle**\n*   **Yellow Rectangle**"
+    },
+    "3840x2160_4K": {
+      "ok": true,
+      "latency_s": 1.87,
+      "prompt_tokens": 8198,
+      "snippet": "Here is a concise list of the colors and shapes visible in the image:\n\n*   **Red Rectangle**\n*   **Green Oval**\n*   **Yellow Rectangle**"
+    }
+  },
+  "tools_and_reasoning": {
+    "valid_tool_call": true,
+    "has_reasoning_content": true,
+    "tool_calls": [
+      {
+        "function": {
+          "arguments": "{\"path\":\"/etc/hostname\",\"start_line\":1}",
+          "name": "read_file"
+        },
+        "id": "call_65a4406f8380b2db",
+        "type": "function"
+      }
+    ],
+    "reasoning_len": 58
+  },
+  "long_ctx": {
+    "ok": true,
+    "prompt_tokens": 132688,
+    "completion_tokens": 12,
+    "ttft_s": 7.75,
+    "prefill_tok_s": 17116.3,
+    "reply": "COBALT-7741-OMEGA"
+  }
+}

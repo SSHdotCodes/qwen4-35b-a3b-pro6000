@@ -4,11 +4,11 @@ Optimized single-stream (`qwengine` PRO 6000 Turbo) and multi-stream/vision (`SG
 
 Three verified configurations are shipped side-by-side — **all strictly using 8-bit FP8 KV cache (`k8v8` / `fp8_e4m3`, BF16 DFlash2 draft KV — NEVER 4-bit KV) and full 512K context**:
 
-1. **Ultra-Fast Single-Stream (`qwengine` PRO 6000 Turbo on `ProCreations/Qwen4-35B-A3B-NVFP4-W4A8`)**:
-   - Built on [`satellitedown/qwengine`](https://github.com/satellitedown/qwengine) (Apache-2.0) + our RTX PRO 6000 96 GB / 188-SM patch (`patches/qwengine-pro6000-turbo.patch`): **19.07 GiB VRAM-resident PLE table** (GPU-side n-gram hash/gather, zero host page faults), **81,920-vocab NVFP4 L2-pinned draft head** (`90.3 MiB < 96 MiB` L2, matching full 248K acceptance), **NVFP4 DFlash2 5-layer MLP** (100% lossless to target), **`router + shared_gate_up` `aux_stream` overlap**, and **16-warp parallel candidate selector**.
-   - **`4.165 ms/step`** (`T=8` verify + DFlash2 = `240.1 steps/s`, `2.894 ms` `T=1` decode), **5.7s cold start**, **48.3 GiB VRAM at 512K ctx (`k8v8`)**!
-   - **Official `T=1.0` (`top_p=0.95`, `top_k=20`)**: **635.1 med / 706.5 mean / 956.0 max tok/s** Non-Think (**687.1 med / 760.6 mean / 1,133.5 max** with lossless draft temp scale `0.85`), **586.8 med / 690.3 mean / 1,099.0 max tok/s** Think, **1,014.8 tok/s** real-world code editing (`--spec auto` Prompt-Lookup + DFlash2), **894.3 tok/s** `coding-turn1 --sample`, **912.6 tok/s** `coding-turn1` greedy!
-   - Parallel tool calling PASS, reasoning tiers (`none`/`low`/`high`/`xhigh`) PASS, **191.5K needle recall PASS** (`16.7K tok/s`). Text-only single-stream specialist.
+1. **Ultra-Fast Single-Stream + Native Vision (`qwengine` PRO 6000 Turbo on `ProCreations/Qwen4-35B-A3B-NVFP4-W4A8`)**:
+   - Built on [`satellitedown/qwengine`](https://github.com/satellitedown/qwengine) (Apache-2.0) + our RTX PRO 6000 96 GB / 188-SM patch (`patches/qwengine-pro6000-turbo.patch`): **19.07 GiB VRAM-resident PLE table** (GPU-side n-gram hash/gather, zero host page faults), **81,920-vocab NVFP4 L2-pinned draft head** (`90.3 MiB < 96 MiB` L2, matching full 248K acceptance), **NVFP4 DFlash2 5-layer MLP** (100% lossless to target), **`router + shared_gate_up` `aux_stream` overlap**, **16-warp parallel candidate selector**, and a **native CUDA Qwen4-VL ViT vision encoder** (851.8 MiB BF16, cuBLASLt + tiled `m16n8k16` FlashAttention, PIL-compatible bicubic preprocessor via `stb_image` + optional `libwebp`, 3D interleaved mRoPE with zero-overhead decode `rope_delta`, and content-hash-safe multimodal KV prefix caching).
+   - **`4.165 ms/step`** (`T=8` verify + DFlash2 = `240.1 steps/s`, `2.894 ms` `T=1` decode), **5.8s cold start**, **49.1 GiB VRAM at 512K ctx (`k8v8`)**!
+   - **Official `T=1.0` (`top_p=0.95`, `top_k=20`)**: **650.4 med / 730.0 mean / 1,109.0 max tok/s** Non-Think (**687.1 med / 760.6 mean / 1,133.5 max** with lossless draft temp scale `0.85`), **586.8 med / 690.3 mean / 1,099.0 max tok/s** Think, **1,014.8 tok/s** real-world code editing (`--spec auto` Prompt-Lookup + DFlash2), **894.3 tok/s** `coding-turn1 --sample`, **912.6 tok/s** `coding-turn1` greedy!
+   - **Native Vision (`2048px` in `0.66s`, `4K 3840×2160` in `1.87s`, real 2000×1141 UI screenshot OCR in `0.40s` / `0.05s` cached multi-turn follow-up)**, parallel tool calling PASS, reasoning tiers (`none`/`low`/`high`/`xhigh`) PASS, **191.5K needle recall PASS** (`16.7K tok/s`).
 2. **Multi-Stream + Vision W4A8 (`SGLang` Wave 4A on `ProCreations/Qwen4-35B-A3B-NVFP4-W4A8`)**:
    - **`5.97–6.14 ms/step`** (`bs=1`, `draft 0.92 + verify 5.03–5.20 ms`) with single-kernel intra-CTA K-split FP8/BF16 GEMV (zero `sk_reduce`), 2-kernel BF16 NVFP4 MoE decode, L2-resident 65K NVFP4 draft head + 512-token supplement, and 4-CTA Cluster-DSMEM HC mix.
    - **502.6 med / 537.1 mean tok/s** (`T=1.0` non-think), peak **895.4 tok/s** (`T=1.0` think), **1,454.4 tok/s** at `c=8`, **33.2K tok/s** prefill, **2048px & 4K vision**, **2.88M-token KV pool (32 concurrent streams)**, OpenAI `/v1/chat/completions` + Anthropic `/v1/messages`, `0.0488` KLD.
@@ -35,10 +35,10 @@ Measured on one RTX PRO 6000 Blackwell Workstation Edition (96 GB, driver `620.7
 | **Concurrent Aggregate `T=1.0` (`c=4` / `c=8`)** | Single-stream (`c=1`) | **1,006.6** / **1,454.4 tok/s** | **671.3** / **1,055.6 tok/s** |
 | **Prefill Throughput** | **17.0–17.6K tok/s** (`16.7K` @ 191.5K) | **33.0–33.2K tok/s** | **30.6–30.8K tok/s** |
 | **Long-Context Needle Recall** | **PASS @ 191.5K tok** (`11.4s TTFT`) | **PASS @ 132.7K tok** (`4.06s TTFT`) | **PASS @ 132.7K tok** (`4.38s TTFT`) |
-| **Vision (`2048px` / `4K`)** | Text-only | **PASS** (`0.79s` / `2.37s`) | **PASS** (`0.86s` / `2.47s`) |
+| **Vision (`2048px` / `4K`)** | **PASS** (`0.66s` / `1.87s`) | **PASS** (`0.79s` / `2.37s`) | **PASS** (`0.86s` / `2.47s`) |
 | **Tools + Reasoning (`none/low/high/xhigh`)** | **PASS** | **PASS** | **PASS** |
 | **Quality (KLD vs Official FP8)** | ~`0.034` *(FP8-A16 dense)* | `0.0488` / `93.46%` top-1 | **`0.000000`** / **`100.00%`** top-1 |
-| **Cold Start / VRAM at 512K ctx (`k8v8`)** | **5.7s** / **48.3 GiB** *(19.1 GiB VRAM PLE)* | ~65s / ~81 GiB (32 streams) | ~65s / ~82 GiB (25 streams) |
+| **Cold Start / VRAM at 512K ctx (`k8v8`)** | **5.8s** / **49.1 GiB** *(19.1 GiB VRAM PLE + 0.83 GiB ViT)* | ~65s / ~81 GiB (32 streams) | ~65s / ~82 GiB (25 streams) |
 
 Raw JSON outputs are checked in under [`results/20261205/`](results/20261205/) (with earlier Wave 2 baseline results preserved under [`results/20261204/`](results/20261204/)).
 
